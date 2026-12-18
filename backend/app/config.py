@@ -1,0 +1,41 @@
+import os
+from pathlib import Path
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class LibraryDef:
+    key: str
+    folder: str
+    label: str
+    kind: str  # "movie" | "series" | "clip"
+    is_private: bool = False
+
+
+MEDIA_ROOT = Path(os.getenv("CINEMA_MEDIA_ROOT", "/data/jellyfin/media"))
+DATA_DIR = Path(os.getenv("CINEMA_DATA_DIR", "/data/vamos-cinema/data"))
+WEB_DIR = Path(os.getenv("CINEMA_WEB_DIR", "/data/vamos-cinema/web"))
+DB_PATH = DATA_DIR / "cinema.db"
+THUMBS_DIR = DATA_DIR / "thumbs"
+COVERS_DIR = DATA_DIR / "covers"
+SUBS_CACHE_DIR = DATA_DIR / "subs_cache"
+
+DEFAULT_PIN = os.getenv("CINEMA_DEFAULT_PIN", "1234")
+HOST = os.getenv("CINEMA_HOST", "0.0.0.0")
+PORT = int(os.getenv("CINEMA_PORT", "8095"))
+
+VIDEO_EXTS = {".mp4", ".mkv", ".avi", ".mov", ".ts", ".wmv", ".webm", ".m4v", ".flv"}
+SUBTITLE_EXTS = {".srt", ".ass", ".ssa", ".vtt"}
+IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp"}
+
+# Explicit mapping for the 4 directories in /data/jellyfin/media.
+# Any extra top-level folders added in the future are auto-discovered as public "other".
+LIBRARIES: list[LibraryDef] = [
+    LibraryDef(key="movie", folder="moives", label="电影", kind="movie", is_private=False),
+    LibraryDef(key="anime", folder="animation", label="番剧", kind="series", is_private=False),
+    LibraryDef(key="fc2", folder="fc2", label="FC2", kind="clip", is_private=True),
+    LibraryDef(key="jaav", folder="jaav", label="JAAV", kind="clip", is_private=True),
+]
+
+LIB_BY_FOLDER = {lib.folder.lower(): lib for lib in LIBRARIES}
+LIB_BY_KEY = {lib.key: lib for lib in LIBRARIES}

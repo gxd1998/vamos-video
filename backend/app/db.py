@@ -1,0 +1,119 @@
+import sqlite3
+from contextlib import contextmanager
+from typing import Iterator
+
+from .config import COVERS_DIR, DATA_DIR, DB_PATH, SUBS_CACHE_DIR, THUMBS_DIR
+
+
+def ensure_dirs() -> None:
+    for d in (DATA_DIR, THUMBS_DIR, COVERS_DIR, SUBS_CACHE_DIR):
+        d.mkdir(parents=True, exist_ok=True)
+
+
+def get_conn() -> sqlite3.Connection:
+    ensure_dirs()
+    conn = sqlite3.connect(str(DB_PATH), timeout=30, check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL;")
+    conn.execute("PRAGMA foreign_keys=ON;")
+    return conn
+
+
+@contextmanager
+def db_session() -> Iterator[sqlite3.Connection]:
+    conn = get_conn()
+    try:
+        yield conn
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def init_db() -> None:
+    with db_session() as conn:
+        conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS media_items (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                item_key TEXT UNIQUE NOT NULL,
+                library_key TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                is_private INTEGER NOT NULL DEFAULT 0,
+                title TEXT NOT NULL,
+                original_title TEXT NOT NULL DEFAULT '',
+                year INTEGER,
+                overview TEXT NOT NULL DEFAULT '',
+                rating REAL,
+                folder_rel TEXT NOT NULL,
+                cover_path TEXT NOT NULL DEFAULT '',
+                backdrop_path TEXT NOT NULL DEFAULT '',
+                cover_aspect TEXT NOT NULL DEFAULT 'poster',
+                is_manual_meta INTEGER NOT NULL DEFAULT 0,
+                tmdb_id INTEGER,
+                file_count INTEGER NOT NULL DEFAULT 0,
+                total_duration REAL NOT NULL DEFAULT 0,
+                added_at INTEGER NOT NULL DEFAULT 0,
+                updated_at INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS media_files (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                item_id INTEGER NOT NULL REFERENCES media_items(id) ON DELETE CASCADE,
+                rel_path TEXT UNIQUE NOT NULL,
+                file_name TEXT NOT NULL,
+                episode_title TEXT NOT NULL,
+                season_num INTEGER NOT NULL DEFAULT 1,
+                episode_num INTEGER NOT NULL DEFAULT 1,
+                file_size INTEGER NOT NULL DEFAULT 0,
+                mtime INTEGER NOT NULL DEFAULT 0,
+                duration REAL NOT NULL DEFAULT 0,
+                width INTEGER NOT NULL DEFAULT 0,
+                height INTEGER NOT NULL DEFAULT 0,
+                video_codec TEXT NOT NULL DEFAULT '',
+                video_profile TEXT NOT NULL DEFAULT '',
+                audio_codec TEXT NOT NULL DEFAULT '',
+                container TEXT NOT NULL DEFAULT '',
+                web_direct INTEGER NOT NULL DEFAULT 0,
+                web_remux INTEGER NOT NULL DEFAULT 0,
+                streams_json TEXT NOT NULL DEFAULT '{}',
+                ext_subs_json TEXT NOT NULL DEFAULT '[]',
+                thumb_path TEXT NOT NULL DEFAULT ''
+            );
+
+            CREATE TABLE IF NOT EXISTS play_progress (
+                file_id INTEGER PRIMARY KEY REFERENCES media_files(id) ON DELETE CASCADE,
+                item_id INTEGER NOT NULL REFERENCES media_items(id) ON DELETE CASCADE,
+                position_sec REAL NOT NULL DEFAULT 0,
+                duration_sec REAL NOT NULL DEFAULT 0,
+                completed INTEGER NOT NULL DEFAULT 0,
+                audio_index INTEGER,
+                subtitle_key TEXT NOT NULL DEFAULT '',
+                updated_at INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS app_settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_items_lib ON media_items(library_key, is_private);
+            CREATE INDEX IF NOT EXISTS idx_files_item ON media_files(item_id, season_num, episode_num);
+            CREATE INDEX IF NOT EXISTS idx_progress_updated ON play_progress(updated_at DESC);
+            """
+        )
+
+
+def get_setting(conn: sqlite3.Connection, key: str, default: str = "") -> str:
+    row = conn.execute("SELECT value FROM app_settings WHERE key = ?", (key,)).fetchone()
+    return row["value"] if row else default
+
+
+def set_setting(conn: sqlite3.Connection, key: str, value: str) -> None:
+    conn.execute(
+        "INSERT INTO app_settings(key, value) VALUES(?, ?) "
+        "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        (key, value),
+    )

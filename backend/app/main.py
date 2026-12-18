@@ -1,0 +1,975 @@
+import asyncio
+import hashlib
+import json
+import logging
+import mimetypes
+import re
+import time
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any, Optional
+
+from fastapi import FastAPI, File, Header, HTTPException, Query, Request, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, PlainTextResponse, Response, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+
+from .config import COVERS_DIR, LIB_BY_KEY, MEDIA_ROOT, WEB_DIR
+from .db import db_session, get_setting, init_db, set_setting
+from .media_utils import (
+    build_web_stream_cmd,
+    check_nvenc_available,
+    check_vaapi_available,
+    convert_external_subtitle_to_vtt,
+    extract_internal_subtitle_to_vtt,
+    get_hw_accel_mode,
+    guess_video_mime,
+    iter_file_range,
+    shift_vtt_timestamps,
+)
+from .scanner import get_scan_status, trigger_scan_async
+from .security import change_pin, ensure_security_settings, is_private_unlocked, issue_private_token, verify_pin
+from .tmdb import download_tmdb_image, search_tmdb
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s [%(name)s] %(message)s")
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logger = logging.getLogger("vamos.cinema")
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    init_db()
+    ensure_security_settings()
+    check_nvenc_available()
+    check_vaapi_available()
+    trigger_scan_async(generate_thumbs=True)
+    yield
+
+
+app = FastAPI(title="方隅影院 Vamos Cinema", version="1.0.0", lifespan=lifespan)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+    expose_headers=["Content-Range", "Accept-Ranges", "Content-Length"],
+)
+
+
+def _unlocked(x_private_token: Optional[str] = None, pt: Optional[str] = None) -> bool:
+    return is_private_unlocked(x_private_token or pt)
+
+
+def _format_audio_label(a: dict[str, Any]) -> str:
+    lang_map = {"chi": "中文/国语", "zho": "中文/国语", "zh": "中文", "eng": "英语", "jpn": "日语", "kor": "韩语", "und": "默认"}
+    lang = lang_map.get((a.get("language") or "").lower(), a.get("language") or "")
+    title = (a.get("title") or "").strip()
+    codec = (a.get("codec") or "").upper()
+    ch = a.get("channels") or 0
+    ch_txt = "5.1" if ch == 6 else ("7.1" if ch == 8 else ("2.0" if ch == 2 else (f"{ch}ch" if ch else "")))
+    parts = [p for p in (title or lang or f"音轨 {a.get('order', 0) + 1}", codec, ch_txt) if p]
+    return " · ".join(parts)
+
+
+def _format_sub_label(s: dict[str, Any]) -> str:
+    lang_map = {"chi": "中文", "zho": "中文", "zh": "中文", "eng": "英文", "jpn": "日文", "kor": "韩文"}
+    title = (s.get("title") or "").strip()
+    lang = lang_map.get((s.get("language") or "").lower(), s.get("language") or "")
+    codec = (s.get("codec") or "").lower()
+    tag = "PGS图形" if "pgs" in codec else ("ASS" if codec in ("ass", "ssa") else ("SRT" if codec in ("subrip", "srt") else codec.upper()))
+    base = title or lang or f"内封字幕 {s.get('order', 0) + 1}"
+    return f"{base} ({tag})" if tag else base
+
+
+def _serialize_file(row: Any, progress_row: Optional[Any] = None, pt: Optional[str] = None) -> dict[str, Any]:
+    streams = json.loads(row["streams_json"] or "{}")
+    ext_subs = json.loads(row["ext_subs_json"] or "[]")
+    audio_list = [
+        {
+            "index": a["index"],
+            "order": a["order"],
+            "codec": a["codec"],
+            "channels": a["channels"],
+            "language": a.get("language", ""),
+            "title": a.get("title", ""),
+            "label": _format_audio_label(a),
+        }
+        for a in (streams.get("audio") or [])
+    ]
+
+    subtitles = []
+    q = f"?pt={pt}" if pt else ""
+    for es in ext_subs:
+        subtitles.append(
+            {
+                "key": es["key"],
+                "source": "external",
+                "is_text": True,
+                "language": es.get("language", "und"),
+                "label": es.get("label", es["name"]),
+                "vtt_url": f"/api/subtitle/{row['id']}/{es['key']}.vtt{q}",
+                "raw_url": f"/api/subtitle/{row['id']}/{es['key']}.raw{q}",
+            }
+        )
+    for ins in (streams.get("subtitles") or []):
+        key = f"int_{ins['index']}"
+        subtitles.append(
+            {
+                "key": key,
+                "source": "internal",
+                "stream_index": ins["index"],
+                "codec": ins["codec"],
+                "is_text": bool(ins.get("is_text")),
+                "language": ins.get("language", "und"),
+                "label": _format_sub_label(ins),
+                "vtt_url": f"/api/subtitle/{row['id']}/{key}.vtt{q}" if ins.get("is_text") else "",
+                "raw_url": "",
+            }
+        )
+
+    pos = float(progress_row["position_sec"]) if progress_row else 0.0
+    dur = float(row["duration"] or (progress_row["duration_sec"] if progress_row else 0.0))
+    pct = round(min(100.0, (pos / dur) * 100.0), 1) if dur > 0 and pos > 0 else 0.0
+
+    return {
+        "id": row["id"],
+        "item_id": row["item_id"],
+        "file_name": row["file_name"],
+        "episode_title": row["episode_title"],
+        "season_num": row["season_num"],
+        "episode_num": row["episode_num"],
+        "file_size": row["file_size"],
+        "duration": dur,
+        "width": row["width"],
+        "height": row["height"],
+        "video_codec": row["video_codec"],
+        "video_profile": row["video_profile"],
+        "audio_codec": row["audio_codec"],
+        "container": row["container"],
+        "web_direct": bool(row["web_direct"]),
+        "web_remux": bool(row["web_remux"]),
+        "audio_tracks": audio_list,
+        "subtitles": subtitles,
+        "thumb_url": f"/api/image/thumb/{row['id']}{q}" if row["thumb_path"] else "",
+        "stream_url": f"/api/stream/{row['id']}{q}",
+        "webstream_url": f"/api/webstream/{row['id']}{q}",
+        "progress": {
+            "position_sec": pos,
+            "duration_sec": dur,
+            "percent": pct,
+            "completed": bool(progress_row["completed"]) if progress_row else False,
+            "audio_index": progress_row["audio_index"] if progress_row else None,
+            "subtitle_key": progress_row["subtitle_key"] if progress_row else "",
+            "updated_at": progress_row["updated_at"] if progress_row else 0,
+        },
+    }
+
+
+def _serialize_item(row: Any, progress_info: Optional[dict[str, Any]] = None, pt: Optional[str] = None) -> dict[str, Any]:
+    q = f"&pt={pt}" if pt else ""
+    q_only = f"?pt={pt}" if pt else ""
+    lib = LIB_BY_KEY.get(row["library_key"])
+    return {
+        "id": row["id"],
+        "library_key": row["library_key"],
+        "library_label": lib.label if lib else row["library_key"],
+        "kind": row["kind"],
+        "is_private": bool(row["is_private"]),
+        "title": row["title"],
+        "original_title": row["original_title"],
+        "year": row["year"],
+        "overview": row["overview"],
+        "rating": row["rating"],
+        "cover_aspect": row["cover_aspect"] or "wide",
+        "cover_url": f"/api/image/item/{row['id']}?type=cover&v={row['updated_at']}{q}" if row["cover_path"] else "",
+        "backdrop_url": f"/api/image/item/{row['id']}?type=backdrop&v={row['updated_at']}{q}" if row["backdrop_path"] else "",
+        "file_count": row["file_count"],
+        "total_duration": row["total_duration"],
+        "added_at": row["added_at"],
+        "updated_at": row["updated_at"],
+        "tmdb_id": row["tmdb_id"],
+        "progress": progress_info,
+        "detail_url": f"/api/items/{row['id']}{q_only}",
+    }
+
+
+# ---------- Health & Scan ----------
+
+@app.get("/api/health")
+def api_health():
+    return {
+        "ok": True,
+        "name": "方隅影院",
+        "version": "1.0.2",
+        "hw_accel": get_hw_accel_mode(),
+        "nvenc": check_nvenc_available(),
+        "vaapi": check_vaapi_available(),
+        "scan": get_scan_status(),
+    }
+
+
+@app.post("/api/scan")
+def api_trigger_scan():
+    started = trigger_scan_async(generate_thumbs=True)
+    return {"started": started, "status": get_scan_status()}
+
+
+@app.get("/api/scan/status")
+def api_scan_status():
+    return get_scan_status()
+
+
+# ---------- Private PIN & Settings ----------
+
+class UnlockBody(BaseModel):
+    pin: str
+
+
+class ChangePinBody(BaseModel):
+    old_pin: str
+    new_pin: str
+
+
+class SettingsBody(BaseModel):
+    tmdb_api_key: Optional[str] = None
+
+
+@app.post("/api/private/unlock")
+def api_private_unlock(body: UnlockBody):
+    if not verify_pin(body.pin):
+        raise HTTPException(status_code=403, detail="PIN 码错误")
+    token, expires_at = issue_private_token()
+    return {"unlocked": True, "token": token, "expires_at": expires_at}
+
+
+@app.get("/api/private/status")
+def api_private_status(
+    x_private_token: Optional[str] = Header(default=None),
+    pt: Optional[str] = Query(default=None),
+):
+    return {"unlocked": _unlocked(x_private_token, pt)}
+
+
+@app.post("/api/private/pin")
+def api_change_pin(body: ChangePinBody):
+    try:
+        ok = change_pin(body.old_pin, body.new_pin)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    if not ok:
+        raise HTTPException(status_code=403, detail="原 PIN 码错误")
+    return {"ok": True}
+
+
+@app.get("/api/settings")
+def api_get_settings():
+    with db_session() as conn:
+        tmdb_key = get_setting(conn, "tmdb_api_key", "")
+    return {
+        "has_tmdb_key": bool(tmdb_key),
+        "hw_accel": get_hw_accel_mode(),
+        "nvenc": check_nvenc_available(),
+        "vaapi": check_vaapi_available(),
+        "media_root": str(MEDIA_ROOT),
+    }
+
+
+@app.put("/api/settings")
+def api_update_settings(body: SettingsBody):
+    with db_session() as conn:
+        if body.tmdb_api_key is not None:
+            set_setting(conn, "tmdb_api_key", body.tmdb_api_key.strip())
+    return {"ok": True}
+
+
+# ---------- Libraries & Items ----------
+
+@app.get("/api/libraries")
+def api_libraries(
+    x_private_token: Optional[str] = Header(default=None),
+    pt: Optional[str] = Query(default=None),
+):
+    unlocked = _unlocked(x_private_token, pt)
+    with db_session() as conn:
+        rows = conn.execute(
+            """
+            SELECT library_key, is_private, COUNT(*) AS item_count, SUM(file_count) AS file_count
+            FROM media_items
+            WHERE (? = 1 OR is_private = 0)
+            GROUP BY library_key, is_private
+            """,
+            (int(unlocked),),
+        ).fetchall()
+
+    counts = {r["library_key"]: (r["item_count"], r["file_count"] or 0, bool(r["is_private"])) for r in rows}
+    ordered_keys = ["movie", "anime"] + (["fc2", "jaav"] if unlocked else [])
+    for k in counts:
+        if k not in ordered_keys:
+            ordered_keys.append(k)
+
+    libs = []
+    for k in ordered_keys:
+        if k not in counts:
+            continue
+        ic, fc, is_priv = counts[k]
+        if is_priv and not unlocked:
+            continue
+        ld = LIB_BY_KEY.get(k)
+        libs.append(
+            {
+                "key": k,
+                "label": ld.label if ld else k,
+                "kind": ld.kind if ld else "movie",
+                "is_private": is_priv,
+                "item_count": ic,
+                "file_count": fc,
+            }
+        )
+    return {"unlocked": unlocked, "libraries": libs}
+
+
+@app.get("/api/continue")
+def api_continue_watching(
+    limit: int = Query(default=12, ge=1, le=50),
+    x_private_token: Optional[str] = Header(default=None),
+    pt: Optional[str] = Query(default=None),
+):
+    token = x_private_token or pt
+    unlocked = _unlocked(x_private_token, pt)
+    with db_session() as conn:
+        rows = conn.execute(
+            """
+            SELECT p.*, f.episode_title, f.season_num, f.episode_num, f.duration AS f_duration,
+                   f.width, f.height, f.video_codec, f.video_profile, f.web_direct, f.web_remux,
+                   f.thumb_path,
+                   i.id AS item_id, i.title AS item_title, i.library_key, i.kind, i.is_private,
+                   i.cover_path, i.backdrop_path, i.file_count, i.updated_at AS item_updated_at
+            FROM play_progress p
+            JOIN media_files f ON f.id = p.file_id
+            JOIN media_items i ON i.id = p.item_id
+            WHERE p.completed = 0 AND p.position_sec >= 5
+              AND (? = 1 OR i.is_private = 0)
+            ORDER BY p.updated_at DESC
+            LIMIT ?
+            """,
+            (int(unlocked), limit),
+        ).fetchall()
+
+    # Keep only the most recent entry per item_id
+    seen_items: set[int] = set()
+    items = []
+    q = f"?pt={token}" if (unlocked and token) else ""
+    q_amp = f"&pt={token}" if (unlocked and token) else ""
+    for r in rows:
+        if r["item_id"] in seen_items:
+            continue
+        seen_items.add(r["item_id"])
+        dur = float(r["f_duration"] or r["duration_sec"] or 0)
+        pos = float(r["position_sec"] or 0)
+        pct = round(min(100.0, (pos / dur) * 100.0), 1) if dur > 0 else 0.0
+        thumb_url = (
+            f"/api/image/thumb/{r['file_id']}{q}"
+            if r["thumb_path"]
+            else (f"/api/image/item/{r['item_id']}?type=cover&v={r['item_updated_at']}{q_amp}" if r["cover_path"] else "")
+        )
+        items.append(
+            {
+                "item_id": r["item_id"],
+                "file_id": r["file_id"],
+                "title": r["item_title"],
+                "episode_title": r["episode_title"],
+                "file_count": r["file_count"],
+                "library_key": r["library_key"],
+                "kind": r["kind"],
+                "is_private": bool(r["is_private"]),
+                "position_sec": pos,
+                "duration_sec": dur,
+                "percent": pct,
+                "width": r["width"],
+                "height": r["height"],
+                "video_codec": r["video_codec"],
+                "thumb_url": thumb_url,
+                "updated_at": r["updated_at"],
+            }
+        )
+    return {"items": items}
+
+
+@app.get("/api/items")
+def api_list_items(
+    library: str = Query(default="all"),
+    q: str = Query(default=""),
+    sort: str = Query(default="recent"),
+    x_private_token: Optional[str] = Header(default=None),
+    pt: Optional[str] = Query(default=None),
+):
+    token = x_private_token or pt
+    unlocked = _unlocked(x_private_token, pt)
+
+    where = ["(? = 1 OR is_private = 0)"]
+    params: list[Any] = [int(unlocked)]
+
+    if library == "public":
+        where.append("is_private = 0")
+    elif library == "private":
+        if not unlocked:
+            return {"items": [], "unlocked": False}
+        where.append("is_private = 1")
+    elif library and library != "all":
+        where.append("library_key = ?")
+        params.append(library)
+
+    if q.strip():
+        like = f"%{q.strip()}%"
+        where.append("(title LIKE ? OR original_title LIKE ? OR folder_rel LIKE ?)")
+        params.extend([like, like, like])
+
+    order_sql = "title COLLATE NOCASE ASC" if sort == "title" else "added_at DESC, id DESC"
+    sql = f"SELECT * FROM media_items WHERE {' AND '.join(where)} ORDER BY {order_sql}"
+
+    with db_session() as conn:
+        rows = conn.execute(sql, params).fetchall()
+        prog_rows = conn.execute(
+            """
+            SELECT p.item_id, p.file_id, p.position_sec, p.duration_sec, p.completed, p.updated_at,
+                   f.episode_title
+            FROM play_progress p
+            JOIN media_files f ON f.id = p.file_id
+            ORDER BY p.updated_at DESC
+            """
+        ).fetchall()
+
+    latest_prog: dict[int, dict[str, Any]] = {}
+    for pr in prog_rows:
+        iid = pr["item_id"]
+        if iid not in latest_prog:
+            dur = float(pr["duration_sec"] or 0)
+            pos = float(pr["position_sec"] or 0)
+            latest_prog[iid] = {
+                "file_id": pr["file_id"],
+                "episode_title": pr["episode_title"],
+                "position_sec": pos,
+                "duration_sec": dur,
+                "percent": round(min(100.0, (pos / dur) * 100.0), 1) if dur > 0 else 0.0,
+                "completed": bool(pr["completed"]),
+                "updated_at": pr["updated_at"],
+            }
+
+    pt_out = token if unlocked else None
+    return {
+        "unlocked": unlocked,
+        "items": [_serialize_item(r, latest_prog.get(r["id"]), pt=pt_out) for r in rows],
+    }
+
+
+@app.get("/api/items/{item_id}")
+def api_item_detail(
+    item_id: int,
+    x_private_token: Optional[str] = Header(default=None),
+    pt: Optional[str] = Query(default=None),
+):
+    token = x_private_token or pt
+    unlocked = _unlocked(x_private_token, pt)
+    with db_session() as conn:
+        item = conn.execute("SELECT * FROM media_items WHERE id = ?", (item_id,)).fetchone()
+        if not item:
+            raise HTTPException(status_code=404, detail="影片不存在")
+        if item["is_private"] and not unlocked:
+            raise HTTPException(status_code=403, detail="私密片库未解锁")
+
+        files = conn.execute(
+            "SELECT * FROM media_files WHERE item_id = ? ORDER BY season_num ASC, episode_num ASC, file_name ASC",
+            (item_id,),
+        ).fetchall()
+        prog_rows = conn.execute("SELECT * FROM play_progress WHERE item_id = ?", (item_id,)).fetchall()
+
+    prog_by_file = {p["file_id"]: p for p in prog_rows}
+    pt_out = token if unlocked else None
+    serialized_files = [_serialize_file(f, prog_by_file.get(f["id"]), pt=pt_out) for f in files]
+
+    # Pick recommended resume file
+    resume_file_id = serialized_files[0]["id"] if serialized_files else None
+    latest_ts = 0
+    for f in serialized_files:
+        u = f["progress"]["updated_at"]
+        if u > latest_ts:
+            latest_ts = u
+            resume_file_id = f["id"]
+
+    data = _serialize_item(item, pt=pt_out)
+    data["files"] = serialized_files
+    data["resume_file_id"] = resume_file_id
+    return data
+
+
+# ---------- Metadata Edit & TMDB Scrape ----------
+
+class UpdateItemMetaBody(BaseModel):
+    title: str
+    year: Optional[int] = None
+    overview: str = ""
+    rating: Optional[float] = None
+
+
+class ApplyTmdbBody(BaseModel):
+    tmdb_id: int
+    title: str
+    original_title: str = ""
+    year: Optional[int] = None
+    overview: str = ""
+    rating: Optional[float] = None
+    poster_path: str = ""
+    backdrop_path: str = ""
+
+
+@app.put("/api/items/{item_id}")
+def api_update_item_meta(
+    item_id: int,
+    body: UpdateItemMetaBody,
+    x_private_token: Optional[str] = Header(default=None),
+    pt: Optional[str] = Query(default=None),
+):
+    unlocked = _unlocked(x_private_token, pt)
+    with db_session() as conn:
+        item = conn.execute("SELECT * FROM media_items WHERE id = ?", (item_id,)).fetchone()
+        if not item:
+            raise HTTPException(status_code=404, detail="影片不存在")
+        if item["is_private"] and not unlocked:
+            raise HTTPException(status_code=403, detail="私密片库未解锁")
+        conn.execute(
+            """
+            UPDATE media_items
+            SET title=?, year=?, overview=?, rating=?, is_manual_meta=1, updated_at=?
+            WHERE id=?
+            """,
+            (body.title.strip() or item["title"], body.year, body.overview.strip(), body.rating, int(time.time()), item_id),
+        )
+    return {"ok": True}
+
+
+@app.post("/api/items/{item_id}/cover")
+async def api_upload_cover(
+    item_id: int,
+    file: UploadFile = File(...),
+    x_private_token: Optional[str] = Header(default=None),
+    pt: Optional[str] = Query(default=None),
+):
+    unlocked = _unlocked(x_private_token, pt)
+    with db_session() as conn:
+        item = conn.execute("SELECT * FROM media_items WHERE id = ?", (item_id,)).fetchone()
+        if not item:
+            raise HTTPException(status_code=404, detail="影片不存在")
+        if item["is_private"] and not unlocked:
+            raise HTTPException(status_code=403, detail="私密片库未解锁")
+
+    raw = await file.read()
+    if len(raw) > 15 * 1024 * 1024:
+        raise HTTPException(status_code=400, detail="图片不能超过 15MB")
+    ext = Path(file.filename or "cover.jpg").suffix.lower()
+    if ext not in (".jpg", ".jpeg", ".png", ".webp"):
+        ext = ".jpg"
+    COVERS_DIR.mkdir(parents=True, exist_ok=True)
+    dest = COVERS_DIR / f"item_{item_id}_{hashlib.md5(raw).hexdigest()[:10]}{ext}"
+    dest.write_bytes(raw)
+
+    with db_session() as conn:
+        conn.execute(
+            "UPDATE media_items SET cover_path=?, cover_aspect='poster', is_manual_meta=1, updated_at=? WHERE id=?",
+            (str(dest), int(time.time()), item_id),
+        )
+    return {"ok": True}
+
+
+@app.get("/api/tmdb/search")
+async def api_tmdb_search(
+    q: str = Query(..., min_length=1),
+    kind: str = Query(default="movie"),
+    year: Optional[int] = Query(default=None),
+):
+    with db_session() as conn:
+        api_key = get_setting(conn, "tmdb_api_key", "")
+    if not api_key:
+        raise HTTPException(status_code=400, detail="请先在「设置」中填入 TMDB API Key")
+    try:
+        results = await search_tmdb(api_key, q.strip(), media_type="series" if kind == "series" else "movie", year=year)
+        return {"results": results}
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"TMDB 查询失败：{exc}")
+
+
+@app.post("/api/items/{item_id}/tmdb")
+async def api_apply_tmdb(
+    item_id: int,
+    body: ApplyTmdbBody,
+    x_private_token: Optional[str] = Header(default=None),
+    pt: Optional[str] = Query(default=None),
+):
+    unlocked = _unlocked(x_private_token, pt)
+    with db_session() as conn:
+        item = conn.execute("SELECT * FROM media_items WHERE id = ?", (item_id,)).fetchone()
+        if not item:
+            raise HTTPException(status_code=404, detail="影片不存在")
+        if item["is_private"] and not unlocked:
+            raise HTTPException(status_code=403, detail="私密片库未解锁")
+
+    poster_local = item["cover_path"]
+    backdrop_local = item["backdrop_path"]
+    try:
+        if body.poster_path:
+            poster_local = await download_tmdb_image(body.poster_path, "w500")
+        if body.backdrop_path:
+            backdrop_local = await download_tmdb_image(body.backdrop_path, "w1280")
+    except Exception as exc:
+        logger.warning("TMDB image download warning: %s", exc)
+
+    with db_session() as conn:
+        conn.execute(
+            """
+            UPDATE media_items
+            SET title=?, original_title=?, year=?, overview=?, rating=?, tmdb_id=?,
+                cover_path=?, backdrop_path=?, cover_aspect='poster', is_manual_meta=1, updated_at=?
+            WHERE id=?
+            """,
+            (
+                body.title.strip() or item["title"],
+                body.original_title.strip() or item["original_title"],
+                body.year,
+                body.overview.strip(),
+                body.rating,
+                body.tmdb_id,
+                poster_local,
+                backdrop_local,
+                int(time.time()),
+                item_id,
+            ),
+        )
+    return {"ok": True}
+
+
+# ---------- Images ----------
+
+@app.get("/api/image/item/{item_id}")
+def api_item_image(
+    item_id: int,
+    type: str = Query(default="cover"),
+    x_private_token: Optional[str] = Header(default=None),
+    pt: Optional[str] = Query(default=None),
+):
+    unlocked = _unlocked(x_private_token, pt)
+    with db_session() as conn:
+        item = conn.execute("SELECT is_private, cover_path, backdrop_path FROM media_items WHERE id = ?", (item_id,)).fetchone()
+    if not item:
+        raise HTTPException(status_code=404)
+    if item["is_private"] and not unlocked:
+        raise HTTPException(status_code=403)
+    target = item["backdrop_path"] if type == "backdrop" and item["backdrop_path"] else item["cover_path"]
+    if not target or not Path(target).exists():
+        raise HTTPException(status_code=404)
+    return FileResponse(target, headers={"Cache-Control": "public, max-age=86400"})
+
+
+@app.get("/api/image/thumb/{file_id}")
+def api_file_thumb(
+    file_id: int,
+    x_private_token: Optional[str] = Header(default=None),
+    pt: Optional[str] = Query(default=None),
+):
+    unlocked = _unlocked(x_private_token, pt)
+    with db_session() as conn:
+        row = conn.execute(
+            """
+            SELECT f.thumb_path, i.is_private
+            FROM media_files f JOIN media_items i ON i.id = f.item_id
+            WHERE f.id = ?
+            """,
+            (file_id,),
+        ).fetchone()
+    if not row:
+        raise HTTPException(status_code=404)
+    if row["is_private"] and not unlocked:
+        raise HTTPException(status_code=403)
+    if not row["thumb_path"] or not Path(row["thumb_path"]).exists():
+        raise HTTPException(status_code=404)
+    return FileResponse(row["thumb_path"], headers={"Cache-Control": "public, max-age=86400"})
+
+
+# ---------- Streaming & Subtitles ----------
+
+def _load_file_for_access(file_id: int, unlocked: bool) -> tuple[Any, Path]:
+    with db_session() as conn:
+        row = conn.execute(
+            """
+            SELECT f.*, i.is_private
+            FROM media_files f JOIN media_items i ON i.id = f.item_id
+            WHERE f.id = ?
+            """,
+            (file_id,),
+        ).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="视频文件不存在")
+    if row["is_private"] and not unlocked:
+        raise HTTPException(status_code=403, detail="私密片库未解锁")
+    video_path = (MEDIA_ROOT / row["rel_path"]).resolve()
+    if not video_path.exists() or not str(video_path).startswith(str(MEDIA_ROOT.resolve())):
+        raise HTTPException(status_code=404, detail="磁盘上找不到该视频文件")
+    return row, video_path
+
+
+@app.head("/api/stream/{file_id}")
+def api_direct_stream_head(
+    file_id: int,
+    x_private_token: Optional[str] = Header(default=None),
+    pt: Optional[str] = Query(default=None),
+):
+    unlocked = _unlocked(x_private_token, pt)
+    _, video_path = _load_file_for_access(file_id, unlocked)
+    file_size = video_path.stat().st_size
+    mime = guess_video_mime(video_path)
+    return Response(
+        status_code=200,
+        media_type=mime,
+        headers={"Accept-Ranges": "bytes", "Content-Length": str(file_size)},
+    )
+
+
+@app.get("/api/stream/{file_id}")
+async def api_direct_stream(
+    file_id: int,
+    request: Request,
+    x_private_token: Optional[str] = Header(default=None),
+    pt: Optional[str] = Query(default=None),
+):
+    unlocked = _unlocked(x_private_token, pt)
+    _, video_path = _load_file_for_access(file_id, unlocked)
+    file_size = video_path.stat().st_size
+    mime = guess_video_mime(video_path)
+    range_header = request.headers.get("range")
+
+    if range_header:
+        m = re.match(r"bytes=(\d*)-(\d*)", range_header.strip())
+        if not m:
+            raise HTTPException(status_code=416, detail="Invalid Range")
+        start_s, end_s = m.group(1), m.group(2)
+        if start_s == "" and end_s != "":
+            suffix = int(end_s)
+            start = max(0, file_size - suffix)
+            end = file_size - 1
+        else:
+            start = int(start_s) if start_s else 0
+            end = int(end_s) if end_s else file_size - 1
+        if start >= file_size or end < start:
+            raise HTTPException(status_code=416, headers={"Content-Range": f"bytes */{file_size}"})
+        end = min(end, file_size - 1)
+        length = end - start + 1
+        headers = {
+            "Content-Range": f"bytes {start}-{end}/{file_size}",
+            "Accept-Ranges": "bytes",
+            "Content-Length": str(length),
+        }
+        return StreamingResponse(
+            iter_file_range(video_path, start, end),
+            status_code=206,
+            media_type=mime,
+            headers=headers,
+        )
+
+    headers = {
+        "Accept-Ranges": "bytes",
+        "Content-Length": str(file_size),
+    }
+    return StreamingResponse(
+        iter_file_range(video_path, 0, file_size - 1),
+        status_code=200,
+        media_type=mime,
+        headers=headers,
+    )
+
+
+@app.get("/api/webstream/{file_id}")
+async def api_web_stream(
+    file_id: int,
+    request: Request,
+    start: float = Query(default=0.0, ge=0.0),
+    audio: Optional[int] = Query(default=None),
+    burn_sub: Optional[int] = Query(default=None),
+    quality: str = Query(default="original"),
+    x_private_token: Optional[str] = Header(default=None),
+    pt: Optional[str] = Query(default=None),
+):
+    unlocked = _unlocked(x_private_token, pt)
+    row, video_path = _load_file_for_access(file_id, unlocked)
+    q = (quality or "original").lower()
+
+    # If file is natively browser-direct and user wants original quality with default track, stream directly with Range
+    if q == "original" and row["web_direct"] and start == 0 and audio is None and burn_sub is None:
+        return await api_direct_stream(file_id, request, x_private_token, pt)
+
+    cmd = build_web_stream_cmd(
+        video_path=video_path,
+        start_sec=start,
+        web_remux=bool(row["web_remux"]) and audio is None and q == "original",
+        audio_stream_index=audio,
+        burn_sub_stream_index=burn_sub,
+        quality=q,
+    )
+    proc = await asyncio.create_subprocess_exec(
+        *cmd,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.DEVNULL,
+    )
+
+    async def stream_gen():
+        try:
+            assert proc.stdout is not None
+            while True:
+                if await request.is_disconnected():
+                    break
+                chunk = await proc.stdout.read(64 * 1024)
+                if not chunk:
+                    break
+                yield chunk
+        finally:
+            if proc.returncode is None:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+                await proc.wait()
+
+    return StreamingResponse(
+        stream_gen(),
+        media_type="video/mp4",
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@app.get("/api/subtitle/{file_id}/{sub_key}.vtt")
+def api_subtitle_vtt(
+    file_id: int,
+    sub_key: str,
+    offset: float = Query(default=0.0, ge=0.0),
+    x_private_token: Optional[str] = Header(default=None),
+    pt: Optional[str] = Query(default=None),
+):
+    unlocked = _unlocked(x_private_token, pt)
+    row, video_path = _load_file_for_access(file_id, unlocked)
+
+    if sub_key.startswith("ext_"):
+        ext_subs = json.loads(row["ext_subs_json"] or "[]")
+        match = next((s for s in ext_subs if s["key"] == sub_key), None)
+        if not match:
+            raise HTTPException(status_code=404, detail="外挂字幕不存在")
+        sub_path = (MEDIA_ROOT / match["rel_path"]).resolve()
+        if not sub_path.exists():
+            raise HTTPException(status_code=404, detail="字幕文件不存在")
+        vtt = shift_vtt_timestamps(convert_external_subtitle_to_vtt(sub_path), offset)
+        return PlainTextResponse(vtt, media_type="text/vtt; charset=utf-8")
+
+    if sub_key.startswith("int_"):
+        try:
+            s_idx = int(sub_key.split("_", 1)[1])
+        except ValueError:
+            raise HTTPException(status_code=400, detail="无效字幕编号")
+        vtt = shift_vtt_timestamps(extract_internal_subtitle_to_vtt(video_path, s_idx), offset)
+        return PlainTextResponse(vtt, media_type="text/vtt; charset=utf-8")
+
+    raise HTTPException(status_code=404, detail="未知字幕类型")
+
+
+@app.get("/api/subtitle/{file_id}/{sub_key}.raw")
+def api_subtitle_raw(
+    file_id: int,
+    sub_key: str,
+    x_private_token: Optional[str] = Header(default=None),
+    pt: Optional[str] = Query(default=None),
+):
+    unlocked = _unlocked(x_private_token, pt)
+    row, _ = _load_file_for_access(file_id, unlocked)
+    ext_subs = json.loads(row["ext_subs_json"] or "[]")
+    match = next((s for s in ext_subs if s["key"] == sub_key), None)
+    if not match:
+        raise HTTPException(status_code=404, detail="外挂字幕不存在")
+    sub_path = (MEDIA_ROOT / match["rel_path"]).resolve()
+    if not sub_path.exists():
+        raise HTTPException(status_code=404, detail="字幕文件不存在")
+    mime = mimetypes.guess_type(str(sub_path))[0] or "application/x-subrip"
+    return FileResponse(sub_path, media_type=mime)
+
+
+# ---------- Playback Progress ----------
+
+class ProgressBody(BaseModel):
+    file_id: int
+    position_sec: float
+    duration_sec: float = 0.0
+    audio_index: Optional[int] = None
+    subtitle_key: str = ""
+
+
+@app.post("/api/progress")
+def api_save_progress(
+    body: ProgressBody,
+    x_private_token: Optional[str] = Header(default=None),
+    pt: Optional[str] = Query(default=None),
+):
+    unlocked = _unlocked(x_private_token, pt)
+    row, _ = _load_file_for_access(body.file_id, unlocked)
+    dur = body.duration_sec if body.duration_sec > 0 else float(row["duration"] or 0)
+    pos = max(0.0, body.position_sec)
+    completed = 0
+    if dur > 60 and (pos / dur >= 0.94 or (dur - pos) <= 45):
+        completed = 1
+    elif 0 < dur <= 60 and pos / dur >= 0.95:
+        completed = 1
+
+    with db_session() as conn:
+        conn.execute(
+            """
+            INSERT INTO play_progress(file_id, item_id, position_sec, duration_sec, completed, audio_index, subtitle_key, updated_at)
+            VALUES(?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(file_id) DO UPDATE SET
+                position_sec=excluded.position_sec,
+                duration_sec=excluded.duration_sec,
+                completed=excluded.completed,
+                audio_index=COALESCE(excluded.audio_index, play_progress.audio_index),
+                subtitle_key=CASE WHEN excluded.subtitle_key != '' THEN excluded.subtitle_key ELSE play_progress.subtitle_key END,
+                updated_at=excluded.updated_at
+            """,
+            (body.file_id, row["item_id"], pos, dur, completed, body.audio_index, body.subtitle_key, int(time.time())),
+        )
+    return {"ok": True, "completed": bool(completed)}
+
+
+@app.delete("/api/progress/{file_id}")
+def api_delete_progress(
+    file_id: int,
+    x_private_token: Optional[str] = Header(default=None),
+    pt: Optional[str] = Query(default=None),
+):
+    unlocked = _unlocked(x_private_token, pt)
+    _load_file_for_access(file_id, unlocked)
+    with db_session() as conn:
+        conn.execute("DELETE FROM play_progress WHERE file_id = ?", (file_id,))
+    return {"ok": True}
+
+
+# ---------- Static Web Frontend ----------
+
+if WEB_DIR.exists() and (WEB_DIR / "assets").exists():
+    app.mount("/assets", StaticFiles(directory=str(WEB_DIR / "assets")), name="assets")
+
+
+@app.get("/{full_path:path}")
+def serve_spa(full_path: str):
+    if full_path.startswith("api/"):
+        raise HTTPException(status_code=404, detail="API route not found")
+    if WEB_DIR.exists():
+        candidate = (WEB_DIR / full_path).resolve()
+        if full_path and candidate.is_file() and str(candidate).startswith(str(WEB_DIR.resolve())):
+            return FileResponse(candidate)
+        index_html = WEB_DIR / "index.html"
+        if index_html.exists():
+            return FileResponse(index_html)
+    return Response("Vamos Cinema API is running. Web UI not built yet.", media_type="text/plain")

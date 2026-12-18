@@ -1,0 +1,367 @@
+<template>
+  <div>
+    <!-- Top Navbar -->
+    <header class="navbar">
+      <div class="nav-left">
+        <div class="brand" @click="selectLib('all')">
+          <div class="brand-icon">影</div>
+          <span class="brand-name">方隅影院</span>
+        </div>
+        <nav class="nav-tabs">
+          <button class="nav-tab" :class="{ active: activeLib === 'all' }" @click="selectLib('all')">
+            全部
+          </button>
+          <button
+            v-for="lib in libraries"
+            :key="lib.key"
+            class="nav-tab"
+            :class="{ active: activeLib === lib.key, private: lib.is_private }"
+            @click="selectLib(lib.key)"
+          >
+            {{ lib.is_private ? '🔒 ' : '' }}{{ lib.label }} ({{ lib.item_count }})
+          </button>
+        </nav>
+      </div>
+
+      <div class="nav-right">
+        <input
+          class="search-box"
+          v-model="searchQuery"
+          placeholder="搜索片名 / 番号 / 番剧..."
+          @input="debouncedLoadItems"
+        />
+        <button class="btn" @click="toggleSort" title="切换排序">
+          {{ sortBy === 'recent' ? '按最新' : '按片名' }}
+        </button>
+        <button class="btn" :disabled="scanStatus.running" @click="triggerScan">
+          {{ scanStatus.running ? '扫描中...' : '↻ 扫描' }}
+        </button>
+        <button
+          class="btn"
+          :class="{ 'btn-danger-soft': unlocked }"
+          @click="onPrivateBtnClick"
+        >
+          {{ unlocked ? '🔓 上锁' : '🔒 私密' }}
+        </button>
+        <button class="btn" @click="modalMode = 'settings'">⚙</button>
+      </div>
+    </header>
+
+    <main class="container">
+      <!-- Continue Watching -->
+      <section v-if="continueList.length && activeLib === 'all' && !searchQuery.trim()">
+        <div class="section-header">
+          <h2>继续观看</h2>
+          <span class="section-sub">与手机 / 电视端进度实时同步</span>
+        </div>
+        <div class="continue-grid">
+          <div
+            v-for="c in continueList"
+            :key="c.file_id"
+            class="continue-card"
+            @click="quickResume(c)"
+          >
+            <div class="thumb-box">
+              <img v-if="c.thumb_url" :src="withPt(c.thumb_url)" loading="lazy" />
+              <div class="play-overlay"><div class="play-circle">▶</div></div>
+              <button class="remove-prog-btn" title="移除记录" @click.stop="removeProgress(c.file_id)">✕</button>
+              <span v-if="formatResolution(c.width, c.height)" class="badge-top-right">
+                {{ formatResolution(c.width, c.height) }}
+              </span>
+              <div class="progress-bar">
+                <div class="progress-bar-fill" :style="{ width: c.percent + '%' }"></div>
+              </div>
+            </div>
+            <div class="card-body">
+              <div class="card-title">
+                {{ c.title }}<span v-if="c.file_count > 1"> · {{ c.episode_title }}</span>
+              </div>
+              <div class="card-meta">
+                看到 {{ formatTime(c.position_sec) }} / {{ formatTime(c.duration_sec) }} · {{ formatRemain(c.position_sec, c.duration_sec) }}
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Main Library Grid -->
+      <section>
+        <div class="section-header">
+          <h2>{{ currentSectionTitle }}</h2>
+          <span class="section-sub">共 {{ items.length }} 项</span>
+        </div>
+
+        <div v-if="loading" class="empty-state">加载媒体库中...</div>
+        <div v-else-if="!items.length" class="empty-state">
+          暂无匹配的影片，可以点击右上角「扫描」刷新媒体目录。
+        </div>
+        <div v-else class="media-grid" :class="{ 'wide-mode': isWideGrid }">
+          <div
+            v-for="item in items"
+            :key="item.id"
+            class="media-card"
+            @click="openDetail(item.id)"
+          >
+            <div class="poster-box" :class="{ wide: isWideGrid }">
+              <img v-if="item.cover_url" :src="withPt(item.cover_url)" :alt="item.title" loading="lazy" />
+              <div v-else class="poster-placeholder">{{ item.title }}</div>
+              <span class="pill-tl">
+                {{ item.file_count > 1 ? `共 ${item.file_count} ${item.kind === 'series' ? '集' : '段'}` : item.library_label }}
+              </span>
+              <span v-if="item.rating" class="pill-tr">★ {{ item.rating }}</span>
+              <div v-if="item.progress && item.progress.percent > 0 && !item.progress.completed" class="progress-bar">
+                <div class="progress-bar-fill" :style="{ width: item.progress.percent + '%' }"></div>
+              </div>
+            </div>
+            <div class="card-body">
+              <div class="card-title">{{ item.title }}</div>
+              <div class="card-meta">
+                <span v-if="item.year">{{ item.year }} · </span>
+                <span>{{ formatTime(item.total_duration) || item.library_label }}</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <!-- Detail Modal -->
+    <ItemDetailModal
+      v-if="detailItem"
+      :item="detailItem"
+      @close="detailItem = null"
+      @play="startPlay"
+      @updated="onItemUpdated"
+      @toast="showToast"
+    />
+
+    <!-- Fullscreen Player -->
+    <VideoPlayerModal
+      v-if="playerState"
+      :item="playerState.item"
+      :initial-file-id="playerState.fileId"
+      @close="onPlayerClose"
+      @progress-saved="loadContinue"
+    />
+
+    <!-- PIN / Settings Modals -->
+    <SettingsPinModals
+      v-if="modalMode"
+      :mode="modalMode"
+      :scan-status="scanStatus"
+      @close="modalMode = ''"
+      @unlocked="onPrivateUnlocked"
+      @scan="triggerScan"
+      @toast="showToast"
+    />
+
+    <div v-if="toastMsg" class="toast">{{ toastMsg }}</div>
+  </div>
+</template>
+
+<script setup>
+import { computed, onMounted, ref } from 'vue'
+import { apiFetch, setPrivateToken, withPt } from './api'
+import { formatRemain, formatResolution, formatTime } from './utils'
+import ItemDetailModal from './components/ItemDetailModal.vue'
+import VideoPlayerModal from './components/VideoPlayerModal.vue'
+import SettingsPinModals from './components/SettingsPinModals.vue'
+
+const libraries = ref([])
+const unlocked = ref(false)
+const activeLib = ref('all')
+const searchQuery = ref('')
+const sortBy = ref('recent')
+const items = ref([])
+const continueList = ref([])
+const loading = ref(true)
+const scanStatus = ref({ running: false })
+
+const detailItem = ref(null)
+const playerState = ref(null)
+const modalMode = ref('')
+const toastMsg = ref('')
+
+let searchTimer = null
+let toastTimer = null
+let scanPollTimer = null
+
+const isWideGrid = computed(() => ['fc2', 'jaav'].includes(activeLib.value))
+
+const currentSectionTitle = computed(() => {
+  if (searchQuery.value.trim()) return `搜索「${searchQuery.value.trim()}」`
+  if (activeLib.value === 'all') return '全部影片'
+  const lib = libraries.value.find((l) => l.key === activeLib.value)
+  return lib ? lib.label : '媒体库'
+})
+
+function showToast(msg) {
+  toastMsg.value = msg
+  clearTimeout(toastTimer)
+  toastTimer = setTimeout(() => {
+    toastMsg.value = ''
+  }, 2600)
+}
+
+async function loadLibraries() {
+  const res = await apiFetch('/api/libraries')
+  unlocked.value = Boolean(res.unlocked)
+  libraries.value = res.libraries || []
+  if (!unlocked.value && ['fc2', 'jaav', 'private'].includes(activeLib.value)) {
+    activeLib.value = 'all'
+  }
+}
+
+async function loadContinue() {
+  try {
+    const res = await apiFetch('/api/continue')
+    continueList.value = res.items || []
+  } catch {
+    continueList.value = []
+  }
+}
+
+async function loadItems() {
+  loading.value = true
+  try {
+    const params = new URLSearchParams({
+      library: activeLib.value === 'all' ? 'public' : activeLib.value,
+      sort: sortBy.value,
+    })
+    if (searchQuery.value.trim()) {
+      params.set('q', searchQuery.value.trim())
+      if (unlocked.value && activeLib.value === 'all') {
+        params.set('library', 'all')
+      }
+    }
+    const res = await apiFetch(`/api/items?${params.toString()}`)
+    items.value = res.items || []
+  } catch (e) {
+    showToast(e.message)
+  } finally {
+    loading.value = false
+  }
+}
+
+function debouncedLoadItems() {
+  clearTimeout(searchTimer)
+  searchTimer = setTimeout(loadItems, 240)
+}
+
+async function refreshAll() {
+  await loadLibraries()
+  await Promise.all([loadContinue(), loadItems()])
+}
+
+function selectLib(key) {
+  activeLib.value = key
+  loadItems()
+}
+
+function toggleSort() {
+  sortBy.value = sortBy.value === 'recent' ? 'title' : 'recent'
+  loadItems()
+}
+
+async function openDetail(itemId) {
+  try {
+    detailItem.value = await apiFetch(`/api/items/${itemId}`)
+  } catch (e) {
+    showToast(e.message)
+  }
+}
+
+async function quickResume(c) {
+  try {
+    const item = await apiFetch(`/api/items/${c.item_id}`)
+    playerState.value = { item, fileId: c.file_id }
+  } catch (e) {
+    showToast(e.message)
+  }
+}
+
+async function removeProgress(fileId) {
+  try {
+    await apiFetch(`/api/progress/${fileId}`, { method: 'DELETE' })
+    loadContinue()
+    loadItems()
+  } catch (e) {
+    showToast(e.message)
+  }
+}
+
+function startPlay(item, fileId) {
+  playerState.value = { item, fileId: fileId || item.files[0]?.id }
+}
+
+function onPlayerClose() {
+  const openId = detailItem.value?.id
+  playerState.value = null
+  loadContinue()
+  loadItems()
+  if (openId) openDetail(openId)
+}
+
+async function onItemUpdated(itemId) {
+  await openDetail(itemId)
+  await loadItems()
+}
+
+function onPrivateBtnClick() {
+  if (unlocked.value) {
+    setPrivateToken('')
+    unlocked.value = false
+    if (['fc2', 'jaav', 'private'].includes(activeLib.value)) {
+      activeLib.value = 'all'
+    }
+    refreshAll()
+    showToast('已重新锁定私密片库')
+  } else {
+    modalMode.value = 'pin'
+  }
+}
+
+async function onPrivateUnlocked() {
+  showToast('私密片库已解锁')
+  await refreshAll()
+}
+
+async function triggerScan() {
+  try {
+    const res = await apiFetch('/api/scan', { method: 'POST' })
+    scanStatus.value = res.status || { running: true }
+    showToast('开始增量扫描媒体库...')
+    pollScanStatus()
+  } catch (e) {
+    showToast(e.message)
+  }
+}
+
+function pollScanStatus() {
+  clearInterval(scanPollTimer)
+  scanPollTimer = setInterval(async () => {
+    try {
+      const st = await apiFetch('/api/scan/status')
+      scanStatus.value = st
+      if (!st.running) {
+        clearInterval(scanPollTimer)
+        await refreshAll()
+        showToast(`扫描完成：${st.scanned_items} 部作品 / ${st.scanned_files} 个视频`)
+      }
+    } catch {
+      clearInterval(scanPollTimer)
+    }
+  }, 1500)
+}
+
+onMounted(async () => {
+  await refreshAll()
+  try {
+    const h = await apiFetch('/api/health')
+    scanStatus.value = h.scan || { running: false }
+    if (scanStatus.value.running) pollScanStatus()
+  } catch {
+    // ignore
+  }
+})
+</script>

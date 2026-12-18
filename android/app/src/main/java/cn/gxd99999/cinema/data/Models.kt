@@ -1,0 +1,90 @@
+package cn.gxd99999.cinema.data
+
+data class LibraryInfo(
+    val key: String,
+    val label: String,
+    val kind: String,
+    val isPrivate: Boolean,
+    val itemCount: Int
+)
+
+data class ContinueItem(
+    val itemId: Int,
+    val fileId: Int,
+    val title: String,
+    val episodeTitle: String,
+    val fileCount: Int,
+    val libraryKey: String,
+    val positionSec: Double,
+    val durationSec: Double,
+    val percent: Double,
+    val width: Int,
+    val height: Int,
+    val thumbUrl: String
+)
+
+data class MediaItemSummary(
+    val id: Int,
+    val libraryKey: String,
+    val libraryLabel: String,
+    val kind: String,
+    val isPrivate: Boolean,
+    val title: String,
+    val year: Int?,
+    val overview: String,
+    val rating: Double?,
+    val coverAspect: String,
+    val coverUrl: String,
+    val backdropUrl: String,
+    val fileCount: Int,
+    val totalDuration: Double,
+    val progressPercent: Double,
+    val progressCompleted: Boolean
+)
+
+data class SubtitleTrackInfo(
+    val key: String,
+    val source: String,
+    val isText: Boolean,
+    val language: String,
+    val label: String,
+    val vttUrl: String,
+    val rawUrl: String
+)
+
+data class AudioTrackInfo(
+    val index: Int,
+    val order: Int,
+    val codec: String,
+    val channels: Int,
+    val language: String,
+    val label: String
+)
+
+data class MediaFileInfo(
+    val id: Int,
+    val itemId: Int,
+    val fileName: String,
+    val episodeTitle: String,
+    val seasonNum: Int,
+    val episodeNum: Int,
+    val fileSize: Long,
+    val duration: Double,
+    val width: Int,
+    val height: Int,
+    val videoCodec: String,
+    val audioCodec: String,
+    val streamUrl: String,
+    val thumbUrl: String,
+    val positionSec: Double,
+    val percent: Double,
+    val completed: Boolean,
+    val audioTracks: List<AudioTrackInfo>,
+    val subtitles: List<SubtitleTrackInfo>
+)
+
+data class MediaItemDetail(
+    val summary: MediaItemSummary,
+    val resumeFileId: Int,
+    val files: List<MediaFileInfo>
+)
