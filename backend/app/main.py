@@ -25,7 +25,6 @@ from .media_utils import (
     extract_internal_subtitle_to_vtt,
     get_hw_accel_mode,
     guess_video_mime,
-    iter_file_range,
     shift_vtt_timestamps,
 )
 from .scanner import get_scan_status, trigger_scan_async
@@ -717,24 +716,7 @@ def _load_file_for_access(file_id: int, unlocked: bool) -> tuple[Any, Path]:
     return row, video_path
 
 
-@app.head("/api/stream/{file_id}")
-def api_direct_stream_head(
-    file_id: int,
-    x_private_token: Optional[str] = Header(default=None),
-    pt: Optional[str] = Query(default=None),
-):
-    unlocked = _unlocked(x_private_token, pt)
-    _, video_path = _load_file_for_access(file_id, unlocked)
-    file_size = video_path.stat().st_size
-    mime = guess_video_mime(video_path)
-    return Response(
-        status_code=200,
-        media_type=mime,
-        headers={"Accept-Ranges": "bytes", "Content-Length": str(file_size)},
-    )
-
-
-@app.get("/api/stream/{file_id}")
+@app.api_route("/api/stream/{file_id}", methods=["GET", "HEAD"])
 async def api_direct_stream(
     file_id: int,
     request: Request,
@@ -743,48 +725,10 @@ async def api_direct_stream(
 ):
     unlocked = _unlocked(x_private_token, pt)
     _, video_path = _load_file_for_access(file_id, unlocked)
-    file_size = video_path.stat().st_size
     mime = guess_video_mime(video_path)
-    range_header = request.headers.get("range")
-
-    if range_header:
-        m = re.match(r"bytes=(\d*)-(\d*)", range_header.strip())
-        if not m:
-            raise HTTPException(status_code=416, detail="Invalid Range")
-        start_s, end_s = m.group(1), m.group(2)
-        if start_s == "" and end_s != "":
-            suffix = int(end_s)
-            start = max(0, file_size - suffix)
-            end = file_size - 1
-        else:
-            start = int(start_s) if start_s else 0
-            end = int(end_s) if end_s else file_size - 1
-        if start >= file_size or end < start:
-            raise HTTPException(status_code=416, headers={"Content-Range": f"bytes */{file_size}"})
-        end = min(end, file_size - 1)
-        length = end - start + 1
-        headers = {
-            "Content-Range": f"bytes {start}-{end}/{file_size}",
-            "Accept-Ranges": "bytes",
-            "Content-Length": str(length),
-        }
-        return StreamingResponse(
-            iter_file_range(video_path, start, end),
-            status_code=206,
-            media_type=mime,
-            headers=headers,
-        )
-
-    headers = {
-        "Accept-Ranges": "bytes",
-        "Content-Length": str(file_size),
-    }
-    return StreamingResponse(
-        iter_file_range(video_path, 0, file_size - 1),
-        status_code=200,
-        media_type=mime,
-        headers=headers,
-    )
+    # Starlette 0.41 FileResponse handles GET/HEAD/Range (206) asynchronously in anyio's threadpool
+    # without blocking the event loop on concurrent MKV header + tail Cues range requests.
+    return FileResponse(path=str(video_path), media_type=mime)
 
 
 @app.get("/api/webstream/{file_id}")
