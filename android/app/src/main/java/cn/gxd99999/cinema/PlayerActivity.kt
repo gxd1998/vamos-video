@@ -8,10 +8,14 @@ import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
+import android.text.InputType
 import android.view.GestureDetector
+import android.view.HapticFeedbackConstants
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
+import android.widget.EditText
 import android.widget.ProgressBar
 import android.widget.SeekBar
 import android.widget.TextView
@@ -51,14 +55,17 @@ class PlayerActivity : AppCompatActivity() {
     private val main = Handler(Looper.getMainLooper())
 
     private var player: ExoPlayer? = null
+    private lateinit var playerRoot: View
     private lateinit var playerView: PlayerView
     private lateinit var hudContainer: View
     private lateinit var pbLoading: ProgressBar
+    private lateinit var tvBoostBadge: TextView
     private lateinit var tvGestureHint: TextView
     private lateinit var seekBar: SeekBar
     private lateinit var tvPos: TextView
     private lateinit var tvDur: TextView
     private lateinit var btnPlayPause: TextView
+    private lateinit var btnSleep: TextView
     private lateinit var btnQuality: TextView
     private lateinit var btnSpeed: TextView
     private lateinit var btnEpisodes: TextView
@@ -74,6 +81,7 @@ class PlayerActivity : AppCompatActivity() {
     private var selectedServerSubKey: String? = null // null = default auto, "" = off
 
     private var currentSpeed: Float = 1.0f
+    private var sleepEndElapsedMs: Long = 0L
     private var userSeeking: Boolean = false
     private var hudVisible: Boolean = true
     private var lastSavedTs: Long = 0L
@@ -115,14 +123,17 @@ class PlayerActivity : AppCompatActivity() {
 
         currentQuality = Prefs.getDefaultPlaybackQuality(this)
 
+        playerRoot = findViewById(R.id.player_root)
         playerView = findViewById(R.id.player_view)
         hudContainer = findViewById(R.id.hud_container)
         pbLoading = findViewById(R.id.pb_loading)
+        tvBoostBadge = findViewById(R.id.tv_boost_badge)
         tvGestureHint = findViewById(R.id.tv_gesture_hint)
         seekBar = findViewById(R.id.seek_bar)
         tvPos = findViewById(R.id.tv_pos)
         tvDur = findViewById(R.id.tv_dur)
         btnPlayPause = findViewById(R.id.btn_play_pause)
+        btnSleep = findViewById(R.id.btn_sleep)
         btnQuality = findViewById(R.id.btn_quality)
         btnSpeed = findViewById(R.id.btn_speed)
         btnEpisodes = findViewById(R.id.btn_episodes)
@@ -174,6 +185,7 @@ class PlayerActivity : AppCompatActivity() {
 
             override fun onIsPlayingChanged(isPlaying: Boolean) {
                 btnPlayPause.text = if (isPlaying) "❚❚ 暂停" else "▶ 播放"
+                playerRoot.keepScreenOn = isPlaying
                 if (isPlaying) scheduleHideHud() else {
                     main.removeCallbacks(hideHudRunnable)
                     saveCurrentProgress()
@@ -200,8 +212,9 @@ class PlayerActivity : AppCompatActivity() {
             finish()
         }
         btnPlayPause.setOnClickListener { togglePlayPause() }
-        findViewById<View>(R.id.btn_rew).setOnClickListener { seekByMs(-15_000) }
-        findViewById<View>(R.id.btn_fwd).setOnClickListener { seekByMs(15_000) }
+        findViewById<View>(R.id.btn_rew).setOnClickListener { seekByMs(-10_000) }
+        findViewById<View>(R.id.btn_fwd).setOnClickListener { seekByMs(10_000) }
+        btnSleep.setOnClickListener { showSleepTimerDialog() }
         btnQuality.setOnClickListener { showQualityDialog() }
         findViewById<View>(R.id.btn_audio).setOnClickListener { showAudioDialog() }
         findViewById<View>(R.id.btn_subtitle).setOnClickListener { showSubtitleDialog() }
@@ -453,6 +466,97 @@ class PlayerActivity : AppCompatActivity() {
         if (exo.isPlaying && pos > 3000L && now - lastSavedTs > 5000L) {
             saveCurrentProgress()
         }
+        checkSleepTimerTick()
+    }
+
+    private fun checkSleepTimerTick() {
+        if (sleepEndElapsedMs <= 0L) return
+        val remainMs = sleepEndElapsedMs - SystemClock.elapsedRealtime()
+        if (remainMs <= 0L) {
+            sleepEndElapsedMs = 0L
+            updateSleepButtonUi(0L)
+            saveCurrentProgress()
+            player?.pause()
+            playerRoot.keepScreenOn = false
+            Toast.makeText(this, "定时已到，已停止播放", Toast.LENGTH_LONG).show()
+            finish()
+        } else {
+            updateSleepButtonUi(remainMs)
+        }
+    }
+
+    private fun updateSleepButtonUi(remainMs: Long) {
+        if (remainMs <= 0L) {
+            btnSleep.text = "定时"
+            btnSleep.setTextColor(Color.WHITE)
+        } else {
+            val sec = (remainMs + 999L) / 1000L
+            btnSleep.text = "⏱ ${TimeFmt.formatSec(sec.toDouble())}"
+            btnSleep.setTextColor(Color.parseColor("#E5A93C"))
+        }
+    }
+
+    private fun setSleepTimerMinutes(minutes: Int) {
+        if (minutes <= 0) {
+            sleepEndElapsedMs = 0L
+            updateSleepButtonUi(0L)
+            showHint("已关闭定时停止")
+        } else {
+            val durMs = minutes * 60_000L
+            sleepEndElapsedMs = SystemClock.elapsedRealtime() + durMs
+            updateSleepButtonUi(durMs)
+            showHint("已设定 $minutes 分钟后停止播放")
+        }
+    }
+
+    private fun showSleepTimerDialog() {
+        val active = sleepEndElapsedMs > 0L
+        val items = mutableListOf(
+            "15 分钟",
+            "30 分钟",
+            "1 小时（60 分钟）",
+            "自定义分钟数..."
+        )
+        if (active) {
+            items.add(0, "关闭当前定时")
+        }
+        AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle("定时关闭")
+            .setItems(items.toTypedArray()) { _, which ->
+                val idx = if (active) which - 1 else which
+                when (idx) {
+                    -1 -> setSleepTimerMinutes(0)
+                    0 -> setSleepTimerMinutes(15)
+                    1 -> setSleepTimerMinutes(30)
+                    2 -> setSleepTimerMinutes(60)
+                    3 -> showCustomSleepDialog()
+                }
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    private fun showCustomSleepDialog() {
+        val input = EditText(this).apply {
+            hint = "请输入分钟数（例如 45）"
+            inputType = InputType.TYPE_CLASS_NUMBER
+            setTextColor(Color.WHITE)
+            setHintTextColor(Color.GRAY)
+            setPadding(40, 28, 40, 28)
+        }
+        AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle("自定义定时关闭（分钟）")
+            .setView(input)
+            .setNegativeButton("取消", null)
+            .setPositiveButton("确定") { _, _ ->
+                val mins = input.text.toString().trim().toIntOrNull()
+                if (mins == null || mins <= 0 || mins > 600) {
+                    Toast.makeText(this, "请输入 1~600 之间的分钟数", Toast.LENGTH_SHORT).show()
+                } else {
+                    setSleepTimerMinutes(mins)
+                }
+            }
+            .show()
     }
 
     private fun saveCurrentProgress(forceComplete: Boolean = false) {
@@ -638,6 +742,7 @@ class PlayerActivity : AppCompatActivity() {
         val maxVol = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
 
         var mode = 0 // 0=none, 1=seek, 2=brightness, 3=volume
+        var longPressBoosting = false
         var startX = 0f
         var startY = 0f
         var startPosMs = 0L
@@ -654,11 +759,23 @@ class PlayerActivity : AppCompatActivity() {
             override fun onDoubleTap(e: MotionEvent): Boolean {
                 val w = playerView.width.coerceAtLeast(1)
                 when {
-                    e.x < w * 0.35f -> seekByMs(-15_000)
-                    e.x > w * 0.65f -> seekByMs(15_000)
+                    e.x < w * 0.40f -> seekByMs(-10_000)
+                    e.x > w * 0.60f -> seekByMs(10_000)
                     else -> togglePlayPause()
                 }
                 return true
+            }
+
+            override fun onLongPress(e: MotionEvent) {
+                val w = playerView.width.coerceAtLeast(1)
+                val exo = player ?: return
+                if (mode == 0 && e.x >= w * 0.50f) {
+                    longPressBoosting = true
+                    if (!exo.isPlaying) exo.play()
+                    exo.playbackParameters = PlaybackParameters(3.0f)
+                    tvBoostBadge.visibility = View.VISIBLE
+                    playerView.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                }
             }
         })
 
@@ -667,6 +784,7 @@ class PlayerActivity : AppCompatActivity() {
             when (ev.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
                     mode = 0
+                    longPressBoosting = false
                     startX = ev.x
                     startY = ev.y
                     startPosMs = currentAbsPosMs()
@@ -674,6 +792,7 @@ class PlayerActivity : AppCompatActivity() {
                     startBright = window.attributes.screenBrightness.let { if (it < 0) 0.5f else it }
                 }
                 MotionEvent.ACTION_MOVE -> {
+                    if (longPressBoosting) return@setOnTouchListener true
                     val dx = ev.x - startX
                     val dy = startY - ev.y
                     val w = playerView.width.coerceAtLeast(1)
@@ -700,7 +819,11 @@ class PlayerActivity : AppCompatActivity() {
                     }
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                    if (mode == 1) {
+                    if (longPressBoosting) {
+                        longPressBoosting = false
+                        player?.playbackParameters = PlaybackParameters(currentSpeed)
+                        tvBoostBadge.visibility = View.GONE
+                    } else if (mode == 1) {
                         val dx = ev.x - startX
                         val w = playerView.width.coerceAtLeast(1)
                         val dur = totalDurationMs()

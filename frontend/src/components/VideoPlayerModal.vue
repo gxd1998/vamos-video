@@ -43,6 +43,8 @@
       <button class="btn btn-primary" @click="reloadAt(currentAbsTime)">重试播放</button>
     </div>
 
+    <div v-if="sleepNotice" class="sleep-pill">{{ sleepNotice }}</div>
+
     <!-- Top HUD -->
     <div class="hud-top" :class="{ hidden: !controlsVisible && playing }">
       <div class="hud-top-left">
@@ -98,6 +100,15 @@
               class="vol-slider"
             />
           </div>
+
+          <select class="hud-select" :value="sleepSelectVal" @change="onSleepChange" title="定时关闭">
+            <option value="0">{{ sleepRemaining > 0 ? `定时：${formatTime(sleepRemaining)}` : '定时：关' }}</option>
+            <option value="15">定时：15 分钟</option>
+            <option value="30">定时：30 分钟</option>
+            <option value="60">定时：1 小时</option>
+            <option value="custom">定时：自定义...</option>
+            <option v-if="sleepRemaining > 0" value="cancel">取消定时</option>
+          </select>
 
           <select class="hud-select" :value="selectedQuality" @change="onQualityChange" title="清晰度">
             <option value="original">画质：原画</option>
@@ -176,6 +187,12 @@ const selectedSubKey = ref('')
 const isWanHost = !/^(localhost|127\.|192\.168\.|10\.|100\.|172\.(1[6-9]|2\d|3[01])\.)/.test(window.location.hostname)
 const selectedQuality = ref(isWanHost ? '720p' : 'original')
 const streamNonce = ref(0)
+
+const sleepRemaining = ref(0)
+const sleepSelectVal = ref('0')
+let sleepTimerId = null
+let sleepBannerTimer = null
+const sleepNotice = ref('')
 
 let hideTimer = null
 let lastSavedAt = 0
@@ -430,6 +447,64 @@ function onRateChange(e) {
   if (videoEl.value) videoEl.value.playbackRate = playbackRate.value
 }
 
+function flashSleepNotice(text) {
+  sleepNotice.value = text
+  clearTimeout(sleepBannerTimer)
+  sleepBannerTimer = setTimeout(() => {
+    sleepNotice.value = ''
+  }, 2600)
+}
+
+function startSleepTimer(minutes) {
+  clearInterval(sleepTimerId)
+  sleepTimerId = null
+  if (!minutes || minutes <= 0) {
+    sleepRemaining.value = 0
+    sleepSelectVal.value = '0'
+    flashSleepNotice('已取消定时关闭')
+    return
+  }
+  sleepRemaining.value = Math.round(minutes * 60)
+  sleepSelectVal.value = '0'
+  flashSleepNotice(`已设定 ${minutes} 分钟后自动暂停播放`)
+  sleepTimerId = setInterval(() => {
+    if (sleepRemaining.value <= 1) {
+      clearInterval(sleepTimerId)
+      sleepTimerId = null
+      sleepRemaining.value = 0
+      if (videoEl.value && !videoEl.value.paused) {
+        videoEl.value.pause()
+      }
+      saveProgress()
+      controlsVisible.value = true
+      flashSleepNotice('定时时间到，已自动暂停播放')
+    } else {
+      sleepRemaining.value -= 1
+    }
+  }, 1000)
+}
+
+function onSleepChange(e) {
+  const val = e.target.value
+  sleepSelectVal.value = '0'
+  if (val === 'cancel' || val === '0') {
+    startSleepTimer(0)
+    return
+  }
+  if (val === 'custom') {
+    const raw = window.prompt('请输入定时关闭分钟数（例如 45）：', '45')
+    if (raw === null) return
+    const mins = Number(raw.trim())
+    if (!Number.isFinite(mins) || mins <= 0 || mins > 600) {
+      flashSleepNotice('请输入 1~600 之间的有效分钟数')
+      return
+    }
+    startSleepTimer(mins)
+    return
+  }
+  startSleepTimer(Number(val))
+}
+
 function onQualityChange(e) {
   const pos = currentAbsTime.value
   selectedQuality.value = e.target.value
@@ -527,6 +602,8 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   clearTimeout(hideTimer)
+  clearInterval(sleepTimerId)
+  clearTimeout(sleepBannerTimer)
   document.removeEventListener('keydown', onKeyDown)
   document.removeEventListener('fullscreenchange', onFsChange)
   saveProgress()
@@ -736,5 +813,20 @@ onBeforeUnmount(() => {
 .vol-slider {
   width: 72px;
   accent-color: var(--accent);
+}
+.sleep-pill {
+  position: absolute;
+  top: 72px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 20;
+  background: rgba(15, 19, 28, 0.88);
+  border: 1px solid rgba(229, 169, 60, 0.55);
+  color: #f3be5a;
+  padding: 8px 18px;
+  border-radius: 999px;
+  font-size: 13px;
+  font-weight: 600;
+  pointer-events: none;
 }
 </style>
