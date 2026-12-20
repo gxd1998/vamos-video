@@ -106,7 +106,7 @@ class MainActivity : AppCompatActivity() {
             startActivity(Intent(this, ComicShelfActivity::class.java))
         }
         findViewById<View>(R.id.tab_phone_livetv).setOnClickListener {
-            showLiveTvComingSoonDialog()
+            startActivity(Intent(this, LiveTvActivity::class.java))
         }
 
         val etSearch = findViewById<EditText>(R.id.et_phone_search)
@@ -128,7 +128,7 @@ class MainActivity : AppCompatActivity() {
         rvGrid.adapter = gridAdapter
 
         val tvLive = findViewById<TextView>(R.id.tv_nav_livetv)
-        tvLive.setOnClickListener { showLiveTvComingSoonDialog() }
+        tvLive.setOnClickListener { startActivity(Intent(this, LiveTvActivity::class.java)) }
         tvLive.setOnFocusChangeListener { v, hasFocus ->
             (v as TextView).setTextColor(
                 if (hasFocus) Color.parseColor("#090B10") else Color.parseColor("#9AA4B8")
@@ -226,7 +226,7 @@ class MainActivity : AppCompatActivity() {
             renderPhoneContinue()
         } else {
             val tvLive = findViewById<TextView>(R.id.tv_nav_livetv)
-        tvLive.setOnClickListener { showLiveTvComingSoonDialog() }
+        tvLive.setOnClickListener { startActivity(Intent(this, LiveTvActivity::class.java)) }
         tvLive.setOnFocusChangeListener { v, hasFocus ->
             (v as TextView).setTextColor(
                 if (hasFocus) Color.parseColor("#090B10") else Color.parseColor("#9AA4B8")

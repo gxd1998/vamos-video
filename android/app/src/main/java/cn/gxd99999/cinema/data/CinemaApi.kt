@@ -304,6 +304,32 @@ object CinemaApi {
         )
     }
 
+    fun getLiveChannels(ctx: Context): List<LiveChannel> {
+        val obj = request(ctx, "/api/live/channels")
+        val arr = obj.optJSONArray("channels") ?: JSONArray()
+        val list = mutableListOf<LiveChannel>()
+        for (i in 0 until arr.length()) {
+            val o = arr.getJSONObject(i)
+            val sArr = o.optJSONArray("sources") ?: JSONArray()
+            val sources = mutableListOf<String>()
+            for (j in 0 until sArr.length()) {
+                val u = sArr.optString(j)
+                if (u.isNotBlank()) sources.add(u)
+            }
+            list.add(
+                LiveChannel(
+                    id = o.optInt("id"),
+                    tvgId = o.optString("tvg_id"),
+                    name = o.optString("name"),
+                    group = o.optString("group"),
+                    logo = o.optString("logo"),
+                    sources = sources
+                )
+            )
+        }
+        return list
+    }
+
     fun fullUrl(ctx: Context, relOrAbs: String): String {
         if (relOrAbs.isBlank()) return ""
         if (relOrAbs.startsWith("http://") || relOrAbs.startsWith("https://")) return relOrAbs

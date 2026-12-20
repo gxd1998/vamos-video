@@ -17,7 +17,15 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from .comics import read_comic_page, scan_comics_library, trigger_comic_scan_async
-from .config import COVERS_DIR, LIB_BY_KEY, MEDIA_ROOT, WEB_DIR
+from .config import COVERS_DIR, LIB_BY_KEY, LIVE_M3U_PATH, MEDIA_ROOT, WEB_DIR
+from .livetv import (
+    fetch_remote_m3u,
+    is_url_allowed_for_proxy,
+    load_live_channels,
+    register_dynamic_host,
+    rewrite_m3u8_for_proxy,
+    save_live_m3u,
+)
 from .db import db_session, get_setting, init_db, set_setting
 from .media_utils import (
     build_web_stream_cmd,
@@ -1172,15 +1180,108 @@ def api_scan_comics():
     return scan_comics_library()
 
 
-# ---------- Reserved Live TV (IPTV) Slot ----------
+# ---------- Live TV (IPTV M3U & Safe HLS Proxy) ----------
+
+class LiveM3uBody(BaseModel):
+    content: str
+
+
+class LiveImportUrlBody(BaseModel):
+    url: str
+
 
 @app.get("/api/live/status")
-def api_live_tv_status():
+@app.get("/api/live/channels")
+def api_live_channels():
+    data = load_live_channels()
     return {
-        "ready": False,
-        "channels": [],
-        "message": "电视直播模块已预留，后续支持导入 M3U 直播源（央视 / 河南卫视等）",
+        "ready": data["ready"],
+        "epg_url": data["epg_url"],
+        "groups": data["groups"],
+        "channel_count": data["channel_count"],
+        "source_count": data["source_count"],
+        "channels": data["channels"],
     }
+
+
+@app.get("/api/live/m3u")
+def api_live_get_m3u():
+    if not LIVE_M3U_PATH.exists():
+        return {"content": ""}
+    return {"content": LIVE_M3U_PATH.read_text(encoding="utf-8", errors="replace")}
+
+
+@app.put("/api/live/m3u")
+def api_live_put_m3u(body: LiveM3uBody):
+    parsed = save_live_m3u(body.content)
+    return {
+        "ok": True,
+        "channel_count": parsed["channel_count"],
+        "source_count": parsed["source_count"],
+    }
+
+
+@app.post("/api/live/import-url")
+async def api_live_import_url(body: LiveImportUrlBody):
+    url = body.url.strip()
+    if not (url.startswith("http://") or url.startswith("https://")):
+        raise HTTPException(status_code=400, detail="请输入有效的 http/https 订阅地址")
+    try:
+        text = await fetch_remote_m3u(url)
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"拉取订阅失败：{exc}")
+    if "#EXTM3U" not in text and "#EXTINF" not in text:
+        raise HTTPException(status_code=400, detail="返回内容不是有效的 M3U 播放列表")
+    parsed = save_live_m3u(text)
+    return {
+        "ok": True,
+        "channel_count": parsed["channel_count"],
+        "source_count": parsed["source_count"],
+    }
+
+
+@app.get("/api/live/proxy")
+async def api_live_proxy(url: str = Query(..., min_length=8)):
+    import httpx
+
+    if not is_url_allowed_for_proxy(url):
+        raise HTTPException(status_code=403, detail="直播源地址不在当前频道列表中")
+
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+        "Accept": "*/*",
+    }
+    try:
+        async with httpx.AsyncClient(timeout=15.0, follow_redirects=True, headers=headers) as client:
+            resp = await client.get(url)
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"直播源连接失败：{exc}")
+
+    if resp.status_code >= 400:
+        raise HTTPException(status_code=502, detail=f"直播源返回 HTTP {resp.status_code}")
+
+    final_url = str(resp.url)
+    register_dynamic_host(final_url)
+    ctype = (resp.headers.get("content-type") or "").lower()
+    is_m3u8 = (
+        ".m3u8" in final_url.lower()
+        or "mpegurl" in ctype
+        or resp.content[:7] == b"#EXTM3U"
+    )
+    if is_m3u8:
+        rewritten = rewrite_m3u8_for_proxy(resp.text, final_url)
+        return PlainTextResponse(
+            rewritten,
+            media_type="application/vnd.apple.mpegurl",
+            headers={"Cache-Control": "no-store"},
+        )
+
+    media_type = resp.headers.get("content-type") or "video/mp2t"
+    return Response(
+        content=resp.content,
+        media_type=media_type,
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 # ---------- Static Web Frontend ----------

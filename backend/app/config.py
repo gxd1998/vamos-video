@@ -20,6 +20,7 @@ THUMBS_DIR = DATA_DIR / "thumbs"
 COVERS_DIR = DATA_DIR / "covers"
 COMIC_COVERS_DIR = DATA_DIR / "comic_covers"
 SUBS_CACHE_DIR = DATA_DIR / "subs_cache"
+LIVE_M3U_PATH = DATA_DIR / "live.m3u"
 
 # Comic library directories: (path, label, is_private)
 COMIC_ROOTS: list[tuple[Path, str, bool]] = [

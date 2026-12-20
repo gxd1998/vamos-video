@@ -120,3 +120,12 @@ data class ComicItem(
     val lastReadAt: Long,
     val coverUrl: String
 )
+
+data class LiveChannel(
+    val id: Int,
+    val tvgId: String,
+    val name: String,
+    val group: String,
+    val logo: String,
+    val sources: List<String>
+)

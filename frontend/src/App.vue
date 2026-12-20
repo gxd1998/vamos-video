@@ -99,13 +99,9 @@
         </div>
       </section>
 
-      <!-- Reserved Live TV Slot -->
-      <section v-if="activeLib === 'livetv'" class="empty-state" style="padding:84px 20px">
-        <div style="font-size:40px;margin-bottom:14px">📺</div>
-        <h2 style="font-size:20px;margin-bottom:8px;color:var(--text)">电视直播（预留扩展位）</h2>
-        <p style="font-size:13px;color:var(--muted);max-width:460px;margin:0 auto;line-height:1.8">
-          后续将在此接入标准 IPTV 直播源（M3U / HLS），支持央视 CCTV、河南卫视及各省卫视一键换台与电视遥控器上下切台。
-        </p>
+      <!-- Live TV View -->
+      <section v-if="activeLib === 'livetv'">
+        <LiveTvView @toast="showToast" />
       </section>
 
       <!-- Comics Shelf -->
@@ -232,6 +228,7 @@ import { formatRemain, formatResolution, formatTime } from './utils'
 import ItemDetailModal from './components/ItemDetailModal.vue'
 import VideoPlayerModal from './components/VideoPlayerModal.vue'
 import ComicReaderModal from './components/ComicReaderModal.vue'
+import LiveTvView from './components/LiveTvView.vue'
 import SettingsPinModals from './components/SettingsPinModals.vue'
 
 const libraries = ref([])
