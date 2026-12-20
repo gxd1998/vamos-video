@@ -185,6 +185,71 @@ object CinemaApi {
         return MediaItemDetail(summary, if (resumeFileId > 0) resumeFileId else (files.firstOrNull()?.id ?: 0), files)
     }
 
+    fun getFeed(ctx: Context, libraries: Set<String>, shuffle: Boolean): List<FeedEntry> {
+        val sb = StringBuilder("/api/feed?shuffle=$shuffle&limit=150")
+        if (libraries.isNotEmpty()) {
+            sb.append("&libraries=${URLEncoder.encode(libraries.joinToString(","), "UTF-8")}")
+        }
+        val obj = request(ctx, sb.toString())
+        val arr = obj.optJSONArray("items") ?: JSONArray()
+        val list = mutableListOf<FeedEntry>()
+        for (i in 0 until arr.length()) {
+            val o = arr.getJSONObject(i)
+            val audioArr = o.optJSONArray("audio_tracks") ?: JSONArray()
+            val audios = mutableListOf<AudioTrackInfo>()
+            for (aIdx in 0 until audioArr.length()) {
+                val a = audioArr.getJSONObject(aIdx)
+                audios.add(
+                    AudioTrackInfo(
+                        index = a.optInt("index"),
+                        order = a.optInt("order"),
+                        codec = a.optString("codec"),
+                        channels = a.optInt("channels"),
+                        language = a.optString("language"),
+                        label = a.optString("label")
+                    )
+                )
+            }
+            val subArr = o.optJSONArray("subtitles") ?: JSONArray()
+            val subs = mutableListOf<SubtitleTrackInfo>()
+            for (sIdx in 0 until subArr.length()) {
+                val s = subArr.getJSONObject(sIdx)
+                subs.add(
+                    SubtitleTrackInfo(
+                        key = s.optString("key"),
+                        source = s.optString("source"),
+                        isText = s.optBoolean("is_text", false),
+                        language = s.optString("language"),
+                        label = s.optString("label"),
+                        vttUrl = s.optString("vtt_url"),
+                        rawUrl = s.optString("raw_url")
+                    )
+                )
+            }
+            list.add(
+                FeedEntry(
+                    itemId = o.optInt("item_id"),
+                    fileId = o.optInt("file_id"),
+                    title = o.optString("title"),
+                    episodeTitle = o.optString("episode_title"),
+                    fileCount = o.optInt("file_count", 1),
+                    libraryKey = o.optString("library_key"),
+                    libraryLabel = o.optString("library_label"),
+                    isPrivate = o.optBoolean("is_private", false),
+                    duration = o.optDouble("duration", 0.0),
+                    width = o.optInt("width", 0),
+                    height = o.optInt("height", 0),
+                    videoCodec = o.optString("video_codec"),
+                    streamUrl = o.optString("stream_url"),
+                    thumbUrl = o.optString("thumb_url"),
+                    audioTracks = audios,
+                    subtitles = subs
+                )
+            )
+        }
+        return list
+    }
+
     fun unlockPrivate(ctx: Context, pin: String): String {
         val res = request(ctx, "/api/private/unlock", method = "POST", jsonBody = JSONObject().put("pin", pin))
         val token = res.optString("token")

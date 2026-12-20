@@ -88,3 +88,22 @@ data class MediaItemDetail(
     val resumeFileId: Int,
     val files: List<MediaFileInfo>
 )
+
+data class FeedEntry(
+    val itemId: Int,
+    val fileId: Int,
+    val title: String,
+    val episodeTitle: String,
+    val fileCount: Int,
+    val libraryKey: String,
+    val libraryLabel: String,
+    val isPrivate: Boolean,
+    val duration: Double,
+    val width: Int,
+    val height: Int,
+    val videoCodec: String,
+    val streamUrl: String,
+    val thumbUrl: String,
+    val audioTracks: List<AudioTrackInfo>,
+    val subtitles: List<SubtitleTrackInfo>
+)

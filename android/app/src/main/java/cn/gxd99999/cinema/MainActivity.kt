@@ -99,6 +99,9 @@ class MainActivity : AppCompatActivity() {
         findViewById<View>(R.id.btn_phone_settings).setOnClickListener { showSettingsDialog() }
         findViewById<View>(R.id.btn_phone_lock).setOnClickListener { onPrivateToggle() }
         findViewById<View>(R.id.tv_phone_error).setOnClickListener { quickToggleNetwork() }
+        findViewById<View>(R.id.tab_phone_feed).setOnClickListener {
+            startActivity(Intent(this, FeedActivity::class.java))
+        }
 
         val etSearch = findViewById<EditText>(R.id.et_phone_search)
         etSearch.addTextChangedListener(object : TextWatcher {

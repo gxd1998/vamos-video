@@ -13,6 +13,8 @@ object Prefs {
     private const val KEY_CUSTOM_URL = "custom_url"
     private const val KEY_UI_MODE = "ui_mode" // auto | phone | tv
     private const val KEY_WAN_QUALITY = "wan_quality" // 720p | 480p | 360p | original
+    private const val KEY_FEED_LIBS = "feed_libs" // comma-separated keys, empty = all visible
+    private const val KEY_FEED_SHUFFLE = "feed_shuffle"
 
     const val DEFAULT_LAN_URL = "http://192.168.1.6:8095"
     const val DEFAULT_WAN_URL = "https://video.gxd99999.cn"
@@ -105,6 +107,21 @@ object Prefs {
         "480p" -> "480P"
         "360p" -> "360P"
         else -> "原画"
+    }
+
+    fun getFeedLibraries(ctx: Context): Set<String> {
+        val raw = sp(ctx).getString(KEY_FEED_LIBS, "") ?: ""
+        return raw.split(",").map { it.trim() }.filter { it.isNotEmpty() }.toSet()
+    }
+
+    fun setFeedLibraries(ctx: Context, libs: Set<String>) {
+        sp(ctx).edit().putString(KEY_FEED_LIBS, libs.sorted().joinToString(",")).apply()
+    }
+
+    fun getFeedShuffle(ctx: Context): Boolean = sp(ctx).getBoolean(KEY_FEED_SHUFFLE, true)
+
+    fun setFeedShuffle(ctx: Context, shuffle: Boolean) {
+        sp(ctx).edit().putBoolean(KEY_FEED_SHUFFLE, shuffle).apply()
     }
 
     fun isTvMode(ctx: Context): Boolean {

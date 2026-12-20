@@ -3,6 +3,7 @@ import hashlib
 import json
 import logging
 import mimetypes
+import random
 import re
 import time
 from contextlib import asynccontextmanager
@@ -462,6 +463,75 @@ def api_list_items(
         "unlocked": unlocked,
         "items": [_serialize_item(r, latest_prog.get(r["id"]), pt=pt_out) for r in rows],
     }
+
+
+@app.get("/api/feed")
+def api_video_feed(
+    libraries: str = Query(default=""),
+    shuffle: bool = Query(default=True),
+    limit: int = Query(default=120, ge=1, le=300),
+    x_private_token: Optional[str] = Header(default=None),
+    pt: Optional[str] = Query(default=None),
+):
+    token = x_private_token or pt
+    unlocked = _unlocked(x_private_token, pt)
+
+    req_libs = [s.strip().lower() for s in libraries.split(",") if s.strip()]
+    where = ["(? = 1 OR i.is_private = 0)"]
+    params: list[Any] = [int(unlocked)]
+
+    if req_libs:
+        placeholders = ",".join("?" for _ in req_libs)
+        where.append(f"i.library_key IN ({placeholders})")
+        params.extend(req_libs)
+
+    sql = f"""
+        SELECT f.*, i.title AS item_title, i.library_key, i.kind, i.is_private,
+               i.file_count, i.cover_path, i.updated_at AS item_updated_at
+        FROM media_files f
+        JOIN media_items i ON i.id = f.item_id
+        WHERE {' AND '.join(where)}
+        ORDER BY i.added_at DESC, f.item_id DESC, f.season_num ASC, f.episode_num ASC
+    """
+    with db_session() as conn:
+        rows = conn.execute(sql, params).fetchall()
+
+    pt_out = token if unlocked else None
+    q = f"?pt={pt_out}" if pt_out else ""
+    q_amp = f"&pt={pt_out}" if pt_out else ""
+
+    entries = []
+    for r in rows:
+        sf = _serialize_file(r, progress_row=None, pt=pt_out)
+        lib = LIB_BY_KEY.get(r["library_key"])
+        thumb = (
+            sf["thumb_url"]
+            or (f"/api/image/item/{r['item_id']}?type=cover&v={r['item_updated_at']}{q_amp}" if r["cover_path"] else "")
+        )
+        entries.append(
+            {
+                "item_id": r["item_id"],
+                "file_id": r["id"],
+                "title": r["item_title"],
+                "episode_title": r["episode_title"],
+                "file_count": r["file_count"],
+                "library_key": r["library_key"],
+                "library_label": lib.label if lib else r["library_key"],
+                "is_private": bool(r["is_private"]),
+                "duration": sf["duration"],
+                "width": sf["width"],
+                "height": sf["height"],
+                "video_codec": sf["video_codec"],
+                "stream_url": sf["stream_url"],
+                "thumb_url": thumb,
+                "audio_tracks": sf["audio_tracks"],
+                "subtitles": sf["subtitles"],
+            }
+        )
+
+    if shuffle:
+        random.shuffle(entries)
+    return {"unlocked": unlocked, "total": len(entries), "items": entries[:limit]}
 
 
 @app.get("/api/items/{item_id}")

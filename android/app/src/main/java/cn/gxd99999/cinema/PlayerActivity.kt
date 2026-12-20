@@ -258,12 +258,15 @@ class PlayerActivity : AppCompatActivity() {
                         finish()
                     } else {
                         btnEpisodes.visibility = if (d.files.size > 1) View.VISIBLE else View.GONE
-                        val resumeMs = if (file.positionSec > 5.0 && !file.completed) {
-                            (file.positionSec * 1000.0).toLong()
-                        } else 0L
+                        val explicitStartMs = intent.getLongExtra("start_pos_ms", -1L)
+                        val resumeMs = when {
+                            explicitStartMs >= 0L -> explicitStartMs
+                            file.positionSec > 5.0 && !file.completed -> (file.positionSec * 1000.0).toLong()
+                            else -> 0L
+                        }
                         selectedServerAudioIndex = null
                         selectedServerSubKey = null
-                        startMediaFile(d, file, resumeMs, announceResume = resumeMs > 0)
+                        startMediaFile(d, file, resumeMs, announceResume = resumeMs > 0 && explicitStartMs < 0L)
                     }
                 }
             } catch (e: Exception) {
