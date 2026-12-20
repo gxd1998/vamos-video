@@ -38,8 +38,10 @@ class ComicShelfActivity : AppCompatActivity() {
     private lateinit var emptyBox: View
     private lateinit var tvEmpty: TextView
     private lateinit var btnUnlockCta: View
+    private lateinit var btnSort: TextView
     private lateinit var btnLock: TextView
 
+    private var comicSort: String = "rank"
     private var comics: List<ComicItem> = emptyList()
     private lateinit var adapter: ComicGridAdapter
 
@@ -65,6 +67,7 @@ class ComicShelfActivity : AppCompatActivity() {
         emptyBox = findViewById(R.id.comic_empty_box)
         tvEmpty = findViewById(R.id.tv_comic_empty)
         btnUnlockCta = findViewById(R.id.btn_comic_unlock_cta)
+        btnSort = findViewById(R.id.btn_comic_sort)
         btnLock = findViewById(R.id.btn_comic_lock)
 
         swipe.setColorSchemeColors(Color.parseColor("#E5A93C"))
@@ -84,8 +87,28 @@ class ComicShelfActivity : AppCompatActivity() {
         rv.adapter = adapter
 
         findViewById<View>(R.id.btn_comic_back).setOnClickListener { finish() }
+        btnSort.setOnClickListener { onCycleSort() }
         btnLock.setOnClickListener { onToggleLock() }
         btnUnlockCta.setOnClickListener { showPinDialog() }
+        updateSortLabel()
+    }
+
+    private fun onCycleSort() {
+        comicSort = when (comicSort) {
+            "rank" -> "recent"
+            "recent" -> "title"
+            else -> "rank"
+        }
+        updateSortLabel()
+        loadComics()
+    }
+
+    private fun updateSortLabel() {
+        btnSort.text = when (comicSort) {
+            "rank" -> "按排行"
+            "recent" -> "最近"
+            else -> "按名称"
+        }
     }
 
     override fun onResume() {
@@ -97,7 +120,7 @@ class ComicShelfActivity : AppCompatActivity() {
         swipe.isRefreshing = true
         io.execute {
             try {
-                val (unlocked, items) = CinemaApi.getComics(this)
+                val (unlocked, items) = CinemaApi.getComics(this, sort = comicSort)
                 if (!unlocked && Prefs.isPrivateUnlocked()) Prefs.lockPrivate()
                 main.post {
                     swipe.isRefreshing = false
@@ -191,7 +214,13 @@ class ComicShelfActivity : AppCompatActivity() {
         override fun onBindViewHolder(holder: ComicVH, position: Int) {
             val item = comics[position]
             ImageLoader.load(this@ComicShelfActivity, holder.ivPoster, item.coverUrl, maxWidth = 480)
-            holder.tvBadge.text = "${item.pageCount} 页"
+            if (item.rankOrder != null) {
+                holder.tvBadge.text = "#${item.rankOrder} · ${item.pageCount} 页"
+                holder.tvBadge.setTextColor(Color.parseColor("#E5A93C"))
+            } else {
+                holder.tvBadge.text = "${item.pageCount} 页"
+                holder.tvBadge.setTextColor(Color.WHITE)
+            }
             holder.tvTitle.text = item.title
             holder.tvSub.text = if (item.lastReadAt > 0) {
                 "读至 ${item.pageIndex + 1} / ${item.pageCount} 页"

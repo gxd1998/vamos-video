@@ -1,4 +1,5 @@
 import hashlib
+import html
 import io
 import json
 import logging
@@ -8,7 +9,7 @@ import threading
 import time
 import zipfile
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 
 from .config import COMIC_ARCHIVE_EXTS, COMIC_COVERS_DIR, COMIC_ROOTS, IMAGE_EXTS
 from .db import db_session
@@ -20,6 +21,97 @@ _comic_scan_lock = threading.Lock()
 
 def _natural_sort_key(text: str) -> list[Any]:
     return [int(tok) if tok.isdigit() else tok.lower() for tok in re.split(r"(\d+)", text)]
+
+
+_RANK_PREFIX_RE = re.compile(r"^(?:#|\[)?(\d{1,5})(?:\])?[\s._\-—、]+(.+)$")
+
+
+def _norm_match_key(name: str) -> str:
+    s = html.unescape(name or "").strip().lower()
+    for ext in (".zip", ".cbz"):
+        if s.endswith(ext):
+            s = s[:-len(ext)]
+    return s.strip()
+
+
+def _load_root_rank_map(root_dir: Path) -> dict[str, int]:
+    """
+    Load optional ranking manifest from root_dir:
+      - ranking.json: ["a.zip", "b.zip"] or [{"rank": 1, "file": "a.zip", "title": "..."}]
+      - order.txt: one filename/title per line (optional leading rank + tab/space, '#' comments ignored)
+    Returns normalized_key -> 1-based rank integer.
+    """
+    rank_map: dict[str, int] = {}
+
+    json_path = root_dir / "ranking.json"
+    if json_path.is_file():
+        try:
+            raw = json.loads(json_path.read_text(encoding="utf-8", errors="replace"))
+            items = raw.get("items") if isinstance(raw, dict) else raw
+            if isinstance(items, list):
+                for idx, entry in enumerate(items, start=1):
+                    if isinstance(entry, str):
+                        k = _norm_match_key(entry)
+                        if k and k not in rank_map:
+                            rank_map[k] = idx
+                    elif isinstance(entry, dict):
+                        r = int(entry.get("rank") or idx)
+                        for field in ("file", "filename", "name", "title"):
+                            val = entry.get(field)
+                            if isinstance(val, str) and val.strip():
+                                k = _norm_match_key(val)
+                                if k and k not in rank_map:
+                                    rank_map[k] = r
+        except Exception as exc:
+            logger.warning("Failed to parse %s: %s", json_path, exc)
+
+    txt_path = root_dir / "order.txt"
+    if txt_path.is_file():
+        try:
+            seq = 0
+            for raw_line in txt_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                line = raw_line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                seq += 1
+                # Support "1\tfilename.zip" or plain "filename.zip"
+                if "\t" in line:
+                    left, right = line.split("\t", 1)
+                    if left.strip().isdigit() and right.strip():
+                        r_num = int(left.strip())
+                        k = _norm_match_key(right)
+                        if k and k not in rank_map:
+                            rank_map[k] = r_num
+                        continue
+                k = _norm_match_key(line)
+                if k and k not in rank_map:
+                    rank_map[k] = seq
+        except Exception as exc:
+            logger.warning("Failed to parse %s: %s", txt_path, exc)
+
+    return rank_map
+
+
+def _resolve_comic_title_and_rank(entry_name: str, is_file: bool, rank_map: dict[str, int]) -> tuple[str, Optional[int]]:
+    raw_stem = Path(entry_name).stem if is_file else entry_name
+    display_title = html.unescape(raw_stem).strip()
+
+    # 1. Exact match in ranking.json / order.txt (by full filename or stem)
+    rank = rank_map.get(_norm_match_key(entry_name)) or rank_map.get(_norm_match_key(raw_stem))
+
+    # 2. Fallback: numeric prefix like "001_作品名.zip" or "[001] 作品名.zip"
+    if rank is None:
+        m = _RANK_PREFIX_RE.match(display_title)
+        if m:
+            num = int(m.group(1))
+            rest = m.group(2).strip()
+            if 1 <= num <= 9999 and len(rest) >= 2:
+                rank = num
+                display_title = rest
+                # Also check manifest against stripped title
+                rank = rank_map.get(_norm_match_key(rest), rank)
+
+    return display_title, rank
 
 
 def _is_valid_image_entry(name: str) -> bool:
@@ -113,6 +205,7 @@ def scan_comics_library() -> dict[str, Any]:
             for root_dir, _label, is_private in COMIC_ROOTS:
                 if not root_dir.exists() or not root_dir.is_dir():
                     continue
+                rank_map = _load_root_rank_map(root_dir)
 
                 for entry in sorted(root_dir.iterdir(), key=lambda x: _natural_sort_key(x.name)):
                     if entry.name.startswith("."):
@@ -122,7 +215,7 @@ def scan_comics_library() -> dict[str, Any]:
                     pages: list[str] = []
                     f_size = 0
                     f_mtime = 0
-                    title = entry.stem if entry.is_file() else entry.name
+                    title, rank_order = _resolve_comic_title_and_rank(entry.name, entry.is_file(), rank_map)
 
                     if entry.is_file() and entry.suffix.lower() in COMIC_ARCHIVE_EXTS:
                         source_type = "zip"
@@ -157,6 +250,11 @@ def scan_comics_library() -> dict[str, Any]:
                         and prev["cover_path"]
                         and Path(prev["cover_path"]).exists()
                     ):
+                        # Always refresh title & rank_order even when ZIP bytes didn't change
+                        conn.execute(
+                            "UPDATE comics SET title=?, rank_order=? WHERE id=?",
+                            (title, rank_order, prev["id"]),
+                        )
                         scanned += 1
                         continue
 
@@ -188,12 +286,12 @@ def scan_comics_library() -> dict[str, Any]:
                         conn.execute(
                             """
                             UPDATE comics
-                            SET title=?, source_type=?, abs_path=?, is_private=?, page_count=?,
+                            SET title=?, source_type=?, abs_path=?, is_private=?, rank_order=?, page_count=?,
                                 file_size=?, mtime=?, cover_path=?, pages_json=?, updated_at=?
                             WHERE id=?
                             """,
                             (
-                                title, source_type, str(entry.resolve()), int(is_private), len(pages),
+                                title, source_type, str(entry.resolve()), int(is_private), rank_order, len(pages),
                                 f_size, f_mtime, cover_path, json.dumps(pages, ensure_ascii=False), now, prev["id"],
                             ),
                         )
@@ -201,12 +299,12 @@ def scan_comics_library() -> dict[str, Any]:
                         conn.execute(
                             """
                             INSERT INTO comics(
-                                comic_key, title, source_type, abs_path, is_private, page_count,
+                                comic_key, title, source_type, abs_path, is_private, rank_order, page_count,
                                 file_size, mtime, cover_path, pages_json, added_at, updated_at
-                            ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                             """,
                             (
-                                comic_key, title, source_type, str(entry.resolve()), int(is_private), len(pages),
+                                comic_key, title, source_type, str(entry.resolve()), int(is_private), rank_order, len(pages),
                                 f_size, f_mtime, cover_path, json.dumps(pages, ensure_ascii=False), f_mtime, now,
                             ),
                         )

@@ -17,7 +17,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from .comics import read_comic_page, scan_comics_library, trigger_comic_scan_async
-from .config import COVERS_DIR, LIB_BY_KEY, LIVE_M3U_PATH, MEDIA_ROOT, WEB_DIR
+from .config import COMIC_ROOTS, COVERS_DIR, LIB_BY_KEY, LIVE_M3U_PATH, MEDIA_ROOT, WEB_DIR
 from .livetv import (
     fetch_remote_m3u,
     is_url_allowed_for_proxy,
@@ -1036,9 +1036,14 @@ def _load_comic_for_access(comic_id: int, unlocked: bool) -> Any:
     return row
 
 
+class ComicOrderBody(BaseModel):
+    content: str
+
+
 @app.get("/api/comics")
 def api_list_comics(
     q: str = Query(default=""),
+    sort: str = Query(default="rank"),
     x_private_token: Optional[str] = Header(default=None),
     pt: Optional[str] = Query(default=None),
 ):
@@ -1050,18 +1055,24 @@ def api_list_comics(
         where.append("c.title LIKE ?")
         params.append(f"%{q.strip()}%")
 
+    if sort == "recent":
+        order_sql = "CASE WHEN p.updated_at IS NOT NULL THEN 0 ELSE 1 END, COALESCE(p.updated_at, c.added_at) DESC, c.id DESC"
+    elif sort == "title":
+        order_sql = "c.title COLLATE NOCASE ASC, c.id ASC"
+    else:
+        order_sql = "CASE WHEN c.rank_order IS NOT NULL THEN 0 ELSE 1 END, c.rank_order ASC, c.added_at DESC, c.id DESC"
+
     with db_session() as conn:
         rows = conn.execute(
             f"""
-            SELECT c.id, c.title, c.source_type, c.is_private, c.page_count, c.file_size,
+            SELECT c.id, c.title, c.source_type, c.is_private, c.rank_order, c.page_count, c.file_size,
                    c.cover_path, c.added_at, c.updated_at,
                    COALESCE(p.page_index, 0) AS page_index,
                    COALESCE(p.updated_at, 0) AS last_read_at
             FROM comics c
             LEFT JOIN comic_progress p ON p.comic_id = c.id
             WHERE {' AND '.join(where)}
-            ORDER BY CASE WHEN p.updated_at IS NOT NULL THEN 0 ELSE 1 END,
-                     COALESCE(p.updated_at, c.added_at) DESC, c.id DESC
+            ORDER BY {order_sql}
             """,
             params,
         ).fetchall()
@@ -1078,6 +1089,7 @@ def api_list_comics(
                 "title": r["title"],
                 "source_type": r["source_type"],
                 "is_private": bool(r["is_private"]),
+                "rank_order": r["rank_order"],
                 "page_count": pc,
                 "file_size": r["file_size"],
                 "page_index": pi,
@@ -1086,7 +1098,35 @@ def api_list_comics(
                 "cover_url": f"/api/comics/{r['id']}/cover?v={r['updated_at']}{q_pt}" if r["cover_path"] else "",
             }
         )
-    return {"unlocked": unlocked, "items": items}
+    return {"unlocked": unlocked, "sort": sort, "items": items}
+
+
+@app.get("/api/comics/order")
+def api_get_comic_order(
+    x_private_token: Optional[str] = Header(default=None),
+    pt: Optional[str] = Query(default=None),
+):
+    if not _unlocked(x_private_token, pt):
+        raise HTTPException(status_code=403, detail="请先解锁私密片库")
+    priv_root = next((r for r, _lbl, priv in COMIC_ROOTS if priv), COMIC_ROOTS[-1][0])
+    order_file = priv_root / "order.txt"
+    content = order_file.read_text(encoding="utf-8", errors="replace") if order_file.is_file() else ""
+    return {"path": str(order_file), "content": content}
+
+
+@app.put("/api/comics/order")
+def api_put_comic_order(
+    body: ComicOrderBody,
+    x_private_token: Optional[str] = Header(default=None),
+    pt: Optional[str] = Query(default=None),
+):
+    if not _unlocked(x_private_token, pt):
+        raise HTTPException(status_code=403, detail="请先解锁私密片库")
+    priv_root = next((r for r, _lbl, priv in COMIC_ROOTS if priv), COMIC_ROOTS[-1][0])
+    priv_root.mkdir(parents=True, exist_ok=True)
+    (priv_root / "order.txt").write_text(body.content, encoding="utf-8")
+    res = scan_comics_library()
+    return {"ok": True, **res}
 
 
 @app.get("/api/comics/{comic_id}")

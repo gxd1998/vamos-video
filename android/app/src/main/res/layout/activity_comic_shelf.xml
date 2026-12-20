@@ -37,6 +37,18 @@
             android:textStyle="bold" />
 
         <TextView
+            android:id="@+id/btn_comic_sort"
+            android:layout_width="wrap_content"
+            android:layout_height="38dp"
+            android:layout_marginEnd="8dp"
+            android:background="@drawable/bg_btn_dark"
+            android:gravity="center"
+            android:paddingHorizontal="11dp"
+            android:text="按排行"
+            android:textColor="@color/text_primary"
+            android:textSize="13sp" />
+
+        <TextView
             android:id="@+id/btn_comic_lock"
             android:layout_width="wrap_content"
             android:layout_height="38dp"

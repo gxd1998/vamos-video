@@ -111,6 +111,7 @@ data class FeedEntry(
 data class ComicItem(
     val id: Int,
     val title: String,
+    val rankOrder: Int?,
     val sourceType: String,
     val isPrivate: Boolean,
     val pageCount: Int,

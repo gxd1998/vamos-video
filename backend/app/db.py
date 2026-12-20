@@ -106,6 +106,7 @@ def init_db() -> None:
                 source_type TEXT NOT NULL,
                 abs_path TEXT NOT NULL,
                 is_private INTEGER NOT NULL DEFAULT 0,
+                rank_order INTEGER DEFAULT NULL,
                 page_count INTEGER NOT NULL DEFAULT 0,
                 file_size INTEGER NOT NULL DEFAULT 0,
                 mtime INTEGER NOT NULL DEFAULT 0,
@@ -127,6 +128,10 @@ def init_db() -> None:
             CREATE INDEX IF NOT EXISTS idx_comics_private ON comics(is_private, added_at DESC);
             """
         )
+        # Safe online migration for existing comics table
+        cols = [r["name"] for r in conn.execute("PRAGMA table_info(comics)").fetchall()]
+        if cols and "rank_order" not in cols:
+            conn.execute("ALTER TABLE comics ADD COLUMN rank_order INTEGER DEFAULT NULL")
 
 
 def get_setting(conn: sqlite3.Connection, key: str, default: str = "") -> str:

@@ -106,9 +106,25 @@
 
       <!-- Comics Shelf -->
       <section v-else-if="activeLib === 'comics'">
-        <div class="section-header">
-          <h2>本地漫画</h2>
-          <span class="section-sub">共 {{ comics.length }} 部 · 支持条漫滚动与左右翻页</span>
+        <div class="section-header" style="flex-wrap:wrap">
+          <div style="display:flex;align-items:baseline;gap:12px">
+            <h2>本地漫画</h2>
+            <span class="section-sub">共 {{ comics.length }} 部 · 支持条漫滚动与左右翻页</span>
+          </div>
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+            <button class="btn" :class="{ 'btn-primary': comicSort === 'rank' }" @click="setComicSort('rank')">
+              按排行
+            </button>
+            <button class="btn" :class="{ 'btn-primary': comicSort === 'recent' }" @click="setComicSort('recent')">
+              最近阅读
+            </button>
+            <button class="btn" :class="{ 'btn-primary': comicSort === 'title' }" @click="setComicSort('title')">
+              按名称
+            </button>
+            <button v-if="unlocked" class="btn" @click="openComicOrderEditor">
+              ⚙ 排序清单
+            </button>
+          </div>
         </div>
         <div v-if="!comics.length" class="empty-state">
           暂无可见漫画。如漫画位于私密目录，请先点击右上角「🔒 私密」解锁。
@@ -123,7 +139,14 @@
             <div class="poster-box">
               <img v-if="c.cover_url" :src="withPt(c.cover_url)" :alt="c.title" loading="lazy" />
               <div v-else class="poster-placeholder">{{ c.title }}</div>
-              <span class="pill-tl">{{ c.page_count }} 页</span>
+              <span
+                v-if="c.rank_order != null"
+                class="pill-tl"
+                style="background:var(--accent);color:#090b10;font-weight:800"
+              >
+                #{{ c.rank_order }}
+              </span>
+              <span :class="c.rank_order != null ? 'pill-tr' : 'pill-tl'">{{ c.page_count }} 页</span>
               <div v-if="c.percent > 0" class="progress-bar">
                 <div class="progress-bar-fill" :style="{ width: c.percent + '%' }"></div>
               </div>
@@ -206,6 +229,32 @@
       @progress-saved="loadComics"
     />
 
+    <!-- Comic Order Editor Modal -->
+    <div v-if="comicOrderOpen" class="modal-mask" @click.self="comicOrderOpen = false">
+      <div class="modal-panel" style="max-width:680px;padding:24px">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">
+          <h3 style="font-size:17px">漫画排行清单（order.txt）</h3>
+          <button class="btn" @click="comicOrderOpen = false">✕</button>
+        </div>
+        <p style="font-size:12px;color:var(--muted);margin-bottom:12px;line-height:1.6">
+          每行填一个压缩包文件名（带或不带 .zip 均可）或作品名，从第 1 行起依次记为 #1、#2、#3……也支持在目录中直接放 <code>ranking.json</code> 或给文件加 <code>001_</code> 编号前缀。
+        </p>
+        <textarea
+          class="input"
+          rows="13"
+          v-model="comicOrderText"
+          placeholder="例如：&#10;【たことかいと】きみの全てを奪うまで.zip&#10;【チョコロ】彼女のスマホを覗いただけなのに.zip"
+          style="font-family:ui-monospace,monospace;font-size:12px;margin-bottom:14px"
+        ></textarea>
+        <div style="display:flex;justify-content:flex-end;gap:10px">
+          <button class="btn" @click="comicOrderOpen = false">取消</button>
+          <button class="btn btn-primary" :disabled="savingComicOrder" @click="saveComicOrder">
+            {{ savingComicOrder ? '保存中...' : '保存并按此排行排序' }}
+          </button>
+        </div>
+      </div>
+    </div>
+
     <!-- PIN / Settings Modals -->
     <SettingsPinModals
       v-if="modalMode"
@@ -234,6 +283,10 @@ import SettingsPinModals from './components/SettingsPinModals.vue'
 const libraries = ref([])
 const comics = ref([])
 const activeComic = ref(null)
+const comicSort = ref('rank')
+const comicOrderOpen = ref(false)
+const comicOrderText = ref('')
+const savingComicOrder = ref(false)
 const unlocked = ref(false)
 const activeLib = ref('all')
 const searchQuery = ref('')
@@ -283,12 +336,46 @@ async function loadLibraries() {
 
 async function loadComics() {
   try {
+    const params = new URLSearchParams({ sort: comicSort.value })
     const q = searchQuery.value.trim()
-    const qs = q ? `?q=${encodeURIComponent(q)}` : ''
-    const res = await apiFetch(`/api/comics${qs}`)
+    if (q) params.set('q', q)
+    const res = await apiFetch(`/api/comics?${params.toString()}`)
     comics.value = res.items || []
   } catch {
     comics.value = []
+  }
+}
+
+function setComicSort(nextSort) {
+  comicSort.value = nextSort
+  loadComics()
+}
+
+async function openComicOrderEditor() {
+  comicOrderOpen.value = true
+  try {
+    const res = await apiFetch('/api/comics/order')
+    comicOrderText.value = res.content || ''
+  } catch (e) {
+    showToast(e.message)
+  }
+}
+
+async function saveComicOrder() {
+  savingComicOrder.value = true
+  try {
+    await apiFetch('/api/comics/order', {
+      method: 'PUT',
+      body: JSON.stringify({ content: comicOrderText.value }),
+    })
+    comicOrderOpen.value = false
+    comicSort.value = 'rank'
+    await loadComics()
+    showToast('漫画排行清单已保存并生效')
+  } catch (e) {
+    showToast(e.message)
+  } finally {
+    savingComicOrder.value = false
   }
 }
 

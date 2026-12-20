@@ -269,9 +269,12 @@ object CinemaApi {
         request(ctx, "/api/scan", method = "POST")
     }
 
-    fun getComics(ctx: Context, query: String = ""): Pair<Boolean, List<ComicItem>> {
-        val path = if (query.isBlank()) "/api/comics" else "/api/comics?q=${URLEncoder.encode(query.trim(), "UTF-8")}"
-        val obj = request(ctx, path)
+    fun getComics(ctx: Context, query: String = "", sort: String = "rank"): Pair<Boolean, List<ComicItem>> {
+        val sb = StringBuilder("/api/comics?sort=${URLEncoder.encode(sort, "UTF-8")}")
+        if (query.isNotBlank()) {
+            sb.append("&q=${URLEncoder.encode(query.trim(), "UTF-8")}")
+        }
+        val obj = request(ctx, sb.toString())
         val unlocked = obj.optBoolean("unlocked", false)
         val arr = obj.optJSONArray("items") ?: JSONArray()
         val list = mutableListOf<ComicItem>()
@@ -281,6 +284,7 @@ object CinemaApi {
                 ComicItem(
                     id = o.optInt("id"),
                     title = o.optString("title"),
+                    rankOrder = if (o.isNull("rank_order")) null else o.optInt("rank_order"),
                     sourceType = o.optString("source_type"),
                     isPrivate = o.optBoolean("is_private", false),
                     pageCount = o.optInt("page_count", 0),
