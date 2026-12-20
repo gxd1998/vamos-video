@@ -25,9 +25,10 @@ LIVE_M3U_PATH = DATA_DIR / "live.m3u"
 # Comic library directories: (path, label, is_private)
 COMIC_ROOTS: list[tuple[Path, str, bool]] = [
     (Path(os.getenv("CINEMA_COMICS_PUBLIC", "/data/comics")), "漫画", False),
-    (Path(os.getenv("CINEMA_COMICS_PRIVATE", "/data/18comic")), "私密漫画", True),
+    (Path(os.getenv("CINEMA_COMICS_PRIVATE", "/data2/18comic")), "私密漫画", True),
 ]
 COMIC_ARCHIVE_EXTS = {".zip", ".cbz"}
+COMIC_AUTO_SCAN_INTERVAL_SEC = int(os.getenv("CINEMA_COMIC_AUTO_SCAN_SEC", "3600"))
 
 DEFAULT_PIN = os.getenv("CINEMA_DEFAULT_PIN", "1234")
 HOST = os.getenv("CINEMA_HOST", "0.0.0.0")

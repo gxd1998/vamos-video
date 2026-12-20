@@ -61,6 +61,71 @@
             android:textStyle="bold" />
     </LinearLayout>
 
+    <!-- Day / Year / All Mode Tabs -->
+    <LinearLayout
+        android:id="@+id/ll_comic_modes"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:gravity="center_vertical"
+        android:orientation="horizontal"
+        android:paddingHorizontal="14dp"
+        android:paddingBottom="8dp">
+
+        <TextView
+            android:id="@+id/btn_mode_day"
+            android:layout_width="wrap_content"
+            android:layout_height="34dp"
+            android:layout_marginEnd="8dp"
+            android:background="@drawable/bg_btn_gold"
+            android:gravity="center"
+            android:paddingHorizontal="14dp"
+            android:text="📅 日榜"
+            android:textColor="#090B10"
+            android:textSize="13sp"
+            android:textStyle="bold" />
+
+        <TextView
+            android:id="@+id/btn_mode_year"
+            android:layout_width="wrap_content"
+            android:layout_height="34dp"
+            android:layout_marginEnd="8dp"
+            android:background="@drawable/bg_btn_dark"
+            android:gravity="center"
+            android:paddingHorizontal="14dp"
+            android:text="🏆 年榜"
+            android:textColor="@color/text_primary"
+            android:textSize="13sp" />
+
+        <TextView
+            android:id="@+id/btn_mode_all"
+            android:layout_width="wrap_content"
+            android:layout_height="34dp"
+            android:background="@drawable/bg_btn_dark"
+            android:gravity="center"
+            android:paddingHorizontal="14dp"
+            android:text="全部"
+            android:textColor="@color/text_primary"
+            android:textSize="13sp" />
+    </LinearLayout>
+
+    <!-- Date / Year Period Pills -->
+    <HorizontalScrollView
+        android:id="@+id/scroll_comic_periods"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:clipToPadding="false"
+        android:paddingHorizontal="14dp"
+        android:paddingBottom="8dp"
+        android:scrollbars="none"
+        android:visibility="gone">
+
+        <LinearLayout
+            android:id="@+id/ll_comic_periods"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:orientation="horizontal" />
+    </HorizontalScrollView>
+
     <androidx.swiperefreshlayout.widget.SwipeRefreshLayout
         android:id="@+id/comic_swipe"
         android:layout_width="match_parent"

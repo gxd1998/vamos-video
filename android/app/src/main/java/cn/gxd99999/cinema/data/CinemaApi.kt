@@ -269,10 +269,49 @@ object CinemaApi {
         request(ctx, "/api/scan", method = "POST")
     }
 
-    fun getComics(ctx: Context, query: String = "", sort: String = "rank"): Pair<Boolean, List<ComicItem>> {
+    fun getComicBuckets(ctx: Context): ComicBucketsResp {
+        val obj = request(ctx, "/api/comics/buckets")
+        val unlocked = obj.optBoolean("unlocked", false)
+        fun parseArr(arr: JSONArray?): List<ComicBucket> {
+            if (arr == null) return emptyList()
+            val out = mutableListOf<ComicBucket>()
+            for (i in 0 until arr.length()) {
+                val o = arr.getJSONObject(i)
+                out.add(
+                    ComicBucket(
+                        key = o.optString("key"),
+                        label = o.optString("label"),
+                        count = o.optInt("count", 0)
+                    )
+                )
+            }
+            return out
+        }
+        return ComicBucketsResp(
+            unlocked = unlocked,
+            days = parseArr(obj.optJSONArray("days")),
+            years = parseArr(obj.optJSONArray("years")),
+            otherCount = obj.optInt("other_count", 0),
+            totalCount = obj.optInt("total_count", 0)
+        )
+    }
+
+    fun getComics(
+        ctx: Context,
+        query: String = "",
+        sort: String = "rank",
+        bucketType: String = "",
+        bucketKey: String = ""
+    ): Pair<Boolean, List<ComicItem>> {
         val sb = StringBuilder("/api/comics?sort=${URLEncoder.encode(sort, "UTF-8")}")
         if (query.isNotBlank()) {
             sb.append("&q=${URLEncoder.encode(query.trim(), "UTF-8")}")
+        }
+        if (bucketType.isNotBlank()) {
+            sb.append("&bucket_type=${URLEncoder.encode(bucketType, "UTF-8")}")
+        }
+        if (bucketKey.isNotBlank()) {
+            sb.append("&bucket_key=${URLEncoder.encode(bucketKey, "UTF-8")}")
         }
         val obj = request(ctx, sb.toString())
         val unlocked = obj.optBoolean("unlocked", false)

@@ -106,6 +106,8 @@ def init_db() -> None:
                 source_type TEXT NOT NULL,
                 abs_path TEXT NOT NULL,
                 is_private INTEGER NOT NULL DEFAULT 0,
+                bucket_type TEXT NOT NULL DEFAULT '',
+                bucket_key TEXT NOT NULL DEFAULT '',
                 rank_order INTEGER DEFAULT NULL,
                 page_count INTEGER NOT NULL DEFAULT 0,
                 file_size INTEGER NOT NULL DEFAULT 0,
@@ -114,6 +116,14 @@ def init_db() -> None:
                 pages_json TEXT NOT NULL DEFAULT '[]',
                 added_at INTEGER NOT NULL DEFAULT 0,
                 updated_at INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS comic_rankings (
+                bucket_type TEXT NOT NULL,
+                bucket_key TEXT NOT NULL,
+                comic_id INTEGER NOT NULL REFERENCES comics(id) ON DELETE CASCADE,
+                rank_order INTEGER DEFAULT NULL,
+                PRIMARY KEY (bucket_type, bucket_key, comic_id)
             );
 
             CREATE TABLE IF NOT EXISTS comic_progress (
@@ -126,12 +136,17 @@ def init_db() -> None:
             CREATE INDEX IF NOT EXISTS idx_files_item ON media_files(item_id, season_num, episode_num);
             CREATE INDEX IF NOT EXISTS idx_progress_updated ON play_progress(updated_at DESC);
             CREATE INDEX IF NOT EXISTS idx_comics_private ON comics(is_private, added_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_comic_rankings_bucket ON comic_rankings(bucket_type, bucket_key, rank_order);
             """
         )
         # Safe online migration for existing comics table
         cols = [r["name"] for r in conn.execute("PRAGMA table_info(comics)").fetchall()]
         if cols and "rank_order" not in cols:
             conn.execute("ALTER TABLE comics ADD COLUMN rank_order INTEGER DEFAULT NULL")
+        if cols and "bucket_type" not in cols:
+            conn.execute("ALTER TABLE comics ADD COLUMN bucket_type TEXT NOT NULL DEFAULT ''")
+        if cols and "bucket_key" not in cols:
+            conn.execute("ALTER TABLE comics ADD COLUMN bucket_key TEXT NOT NULL DEFAULT ''")
 
 
 def get_setting(conn: sqlite3.Connection, key: str, default: str = "") -> str:

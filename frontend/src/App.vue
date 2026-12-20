@@ -21,12 +21,12 @@
             {{ lib.is_private ? '🔒 ' : '' }}{{ lib.label }} ({{ lib.item_count }})
           </button>
           <button
-            v-if="comics.length > 0 || unlocked"
+            v-if="comicBuckets.total_count > 0 || comics.length > 0 || unlocked"
             class="nav-tab"
             :class="{ active: activeLib === 'comics', private: comicsHasPrivateOnly }"
             @click="selectLib('comics')"
           >
-            {{ comicsHasPrivateOnly ? '🔒 ' : '' }}漫画 ({{ comics.length }})
+            {{ comicsHasPrivateOnly ? '🔒 ' : '' }}漫画 ({{ comicBuckets.total_count || comics.length }})
           </button>
           <button
             class="nav-tab"
@@ -108,8 +108,8 @@
       <section v-else-if="activeLib === 'comics'">
         <div class="section-header" style="flex-wrap:wrap">
           <div style="display:flex;align-items:baseline;gap:12px">
-            <h2>本地漫画</h2>
-            <span class="section-sub">共 {{ comics.length }} 部 · 支持条漫滚动与左右翻页</span>
+            <h2>{{ comicSectionTitle }}</h2>
+            <span class="section-sub">共 {{ comics.length }} 部 · 每小时自动扫描</span>
           </div>
           <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
             <button class="btn" :class="{ 'btn-primary': comicSort === 'rank' }" @click="setComicSort('rank')">
@@ -126,6 +126,66 @@
             </button>
           </div>
         </div>
+
+        <!-- Day / Year Mode Tabs + Period Pills -->
+        <div v-if="unlocked || comicBuckets.total_count > 0" style="display:flex;flex-direction:column;gap:10px;margin-bottom:18px">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            <button
+              class="nav-tab"
+              :class="{ active: comicBucketType === 'day' }"
+              @click="selectComicBucketType('day')"
+            >
+              📅 日榜 ({{ comicBuckets.days.length }}天)
+            </button>
+            <button
+              class="nav-tab"
+              :class="{ active: comicBucketType === 'year' }"
+              @click="selectComicBucketType('year')"
+            >
+              🏆 年榜 ({{ comicBuckets.years.length }}年)
+            </button>
+            <button
+              class="nav-tab"
+              :class="{ active: comicBucketType === 'all' }"
+              @click="selectComicBucketType('all')"
+            >
+              📚 全部 ({{ comicBuckets.total_count }})
+            </button>
+          </div>
+
+          <div
+            v-if="comicBucketType === 'day' && comicBuckets.days.length"
+            style="display:flex;align-items:center;gap:8px;overflow-x:auto;padding-bottom:4px"
+          >
+            <button
+              v-for="d in comicBuckets.days"
+              :key="d.key"
+              class="btn"
+              :class="{ 'btn-primary': comicBucketKey === d.key }"
+              style="white-space:nowrap;flex-shrink:0"
+              @click="selectComicBucketKey(d.key)"
+            >
+              {{ d.label }} ({{ d.count }})
+            </button>
+          </div>
+
+          <div
+            v-else-if="comicBucketType === 'year' && comicBuckets.years.length"
+            style="display:flex;align-items:center;gap:8px;overflow-x:auto;padding-bottom:4px"
+          >
+            <button
+              v-for="y in comicBuckets.years"
+              :key="y.key"
+              class="btn"
+              :class="{ 'btn-primary': comicBucketKey === y.key }"
+              style="white-space:nowrap;flex-shrink:0"
+              @click="selectComicBucketKey(y.key)"
+            >
+              {{ y.label }} ({{ y.count }})
+            </button>
+          </div>
+        </div>
+
         <div v-if="!comics.length" class="empty-state">
           暂无可见漫画。如漫画位于私密目录，请先点击右上角「🔒 私密」解锁。
         </div>
@@ -282,6 +342,9 @@ import SettingsPinModals from './components/SettingsPinModals.vue'
 
 const libraries = ref([])
 const comics = ref([])
+const comicBuckets = ref({ days: [], years: [], other_count: 0, total_count: 0 })
+const comicBucketType = ref('day')
+const comicBucketKey = ref('')
 const activeComic = ref(null)
 const comicSort = ref('rank')
 const comicOrderOpen = ref(false)
@@ -317,6 +380,15 @@ const currentSectionTitle = computed(() => {
   return lib ? lib.label : '媒体库'
 })
 
+const comicSectionTitle = computed(() => {
+  if (searchQuery.value.trim()) return `漫画搜索「${searchQuery.value.trim()}」`
+  if (comicBucketType.value === 'day' && comicBucketKey.value) return `日榜 · ${comicBucketKey.value}`
+  if (comicBucketType.value === 'year' && comicBucketKey.value) {
+    return `年榜 · ${/^\d+$/.test(comicBucketKey.value) ? comicBucketKey.value + '年' : comicBucketKey.value}`
+  }
+  return '全部漫画'
+})
+
 function showToast(msg) {
   toastMsg.value = msg
   clearTimeout(toastTimer)
@@ -334,16 +406,81 @@ async function loadLibraries() {
   }
 }
 
+async function loadComicBuckets() {
+  try {
+    const res = await apiFetch('/api/comics/buckets')
+    comicBuckets.value = {
+      days: res.days || [],
+      years: res.years || [],
+      other_count: res.other_count || 0,
+      total_count: res.total_count || 0,
+    }
+    if (comicBucketType.value === 'day') {
+      if (comicBuckets.value.days.length) {
+        if (!comicBuckets.value.days.some((d) => d.key === comicBucketKey.value)) {
+          comicBucketKey.value = comicBuckets.value.days[0].key
+        }
+      } else if (comicBuckets.value.years.length) {
+        comicBucketType.value = 'year'
+        comicBucketKey.value = comicBuckets.value.years[0].key
+      } else {
+        comicBucketKey.value = ''
+      }
+    } else if (comicBucketType.value === 'year') {
+      if (comicBuckets.value.years.length) {
+        if (!comicBuckets.value.years.some((y) => y.key === comicBucketKey.value)) {
+          comicBucketKey.value = comicBuckets.value.years[0].key
+        }
+      } else if (comicBuckets.value.days.length) {
+        comicBucketType.value = 'day'
+        comicBucketKey.value = comicBuckets.value.days[0].key
+      } else {
+        comicBucketKey.value = ''
+      }
+    }
+  } catch {
+    comicBuckets.value = { days: [], years: [], other_count: 0, total_count: 0 }
+  }
+}
+
 async function loadComics() {
   try {
     const params = new URLSearchParams({ sort: comicSort.value })
     const q = searchQuery.value.trim()
-    if (q) params.set('q', q)
+    if (q) {
+      params.set('q', q)
+      params.set('bucket_type', 'all')
+    } else if (comicBucketType.value === 'day' || comicBucketType.value === 'year') {
+      params.set('bucket_type', comicBucketType.value)
+      if (comicBucketKey.value) params.set('bucket_key', comicBucketKey.value)
+    } else {
+      params.set('bucket_type', 'all')
+    }
     const res = await apiFetch(`/api/comics?${params.toString()}`)
     comics.value = res.items || []
+    if (!q && (comicBucketType.value === 'day' || comicBucketType.value === 'year') && res.bucket_key) {
+      comicBucketKey.value = res.bucket_key
+    }
   } catch {
     comics.value = []
   }
+}
+
+function selectComicBucketType(nextType) {
+  comicBucketType.value = nextType
+  if (nextType === 'day') {
+    comicBucketKey.value = comicBuckets.value.days[0]?.key || ''
+  } else if (nextType === 'year') {
+    comicBucketKey.value = comicBuckets.value.years[0]?.key || ''
+  } else {
+    comicBucketKey.value = ''
+  }
+  loadComics()
+}
+
+function selectComicBucketKey(nextKey) {
+  comicBucketKey.value = nextKey
+  loadComics()
 }
 
 function setComicSort(nextSort) {
@@ -354,7 +491,13 @@ function setComicSort(nextSort) {
 async function openComicOrderEditor() {
   comicOrderOpen.value = true
   try {
-    const res = await apiFetch('/api/comics/order')
+    const params = new URLSearchParams()
+    if (comicBucketType.value === 'day' || comicBucketType.value === 'year') {
+      params.set('bucket_type', comicBucketType.value)
+      if (comicBucketKey.value) params.set('bucket_key', comicBucketKey.value)
+    }
+    const q = params.toString()
+    const res = await apiFetch(`/api/comics/order${q ? '?' + q : ''}`)
     comicOrderText.value = res.content || ''
   } catch (e) {
     showToast(e.message)
@@ -364,12 +507,18 @@ async function openComicOrderEditor() {
 async function saveComicOrder() {
   savingComicOrder.value = true
   try {
+    const payload = { content: comicOrderText.value }
+    if (comicBucketType.value === 'day' || comicBucketType.value === 'year') {
+      payload.bucket_type = comicBucketType.value
+      payload.bucket_key = comicBucketKey.value
+    }
     await apiFetch('/api/comics/order', {
       method: 'PUT',
-      body: JSON.stringify({ content: comicOrderText.value }),
+      body: JSON.stringify(payload),
     })
     comicOrderOpen.value = false
     comicSort.value = 'rank'
+    await loadComicBuckets()
     await loadComics()
     showToast('漫画排行清单已保存并生效')
   } catch (e) {
@@ -420,13 +569,15 @@ function debouncedLoadItems() {
 
 async function refreshAll() {
   await loadLibraries()
+  await loadComicBuckets()
   await Promise.all([loadContinue(), loadItems(), loadComics()])
 }
 
 function selectLib(key) {
   activeLib.value = key
-  if (key === 'comics') loadComics()
-  else if (key !== 'livetv') loadItems()
+  if (key === 'comics') {
+    loadComicBuckets().then(() => loadComics())
+  } else if (key !== 'livetv') loadItems()
 }
 
 function toggleSort() {

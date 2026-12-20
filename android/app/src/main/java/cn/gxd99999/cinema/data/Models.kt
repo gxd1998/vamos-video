@@ -108,6 +108,20 @@ data class FeedEntry(
     val subtitles: List<SubtitleTrackInfo>
 )
 
+data class ComicBucket(
+    val key: String,
+    val label: String,
+    val count: Int
+)
+
+data class ComicBucketsResp(
+    val unlocked: Boolean,
+    val days: List<ComicBucket>,
+    val years: List<ComicBucket>,
+    val otherCount: Int,
+    val totalCount: Int
+)
+
 data class ComicItem(
     val id: Int,
     val title: String,

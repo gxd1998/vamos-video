@@ -17,7 +17,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from .comics import get_comic_scan_status, read_comic_page, scan_comics_library, trigger_comic_scan_async
-from .config import COMIC_ROOTS, COVERS_DIR, LIB_BY_KEY, LIVE_M3U_PATH, MEDIA_ROOT, WEB_DIR
+from .config import COMIC_AUTO_SCAN_INTERVAL_SEC, COMIC_ROOTS, COVERS_DIR, LIB_BY_KEY, LIVE_M3U_PATH, MEDIA_ROOT, WEB_DIR
 from .livetv import (
     fetch_remote_m3u,
     is_url_allowed_for_proxy,
@@ -55,7 +55,25 @@ async def lifespan(_app: FastAPI):
     check_vaapi_available()
     trigger_scan_async(generate_thumbs=True)
     trigger_comic_scan_async()
-    yield
+
+    stop_evt = asyncio.Event()
+
+    async def _hourly_comic_scan_loop():
+        interval = max(300, COMIC_AUTO_SCAN_INTERVAL_SEC)
+        while not stop_evt.is_set():
+            try:
+                await asyncio.wait_for(stop_evt.wait(), timeout=interval)
+                break
+            except asyncio.TimeoutError:
+                logger.info("Scheduled hourly comic scan triggered")
+                trigger_comic_scan_async()
+
+    auto_scan_task = asyncio.create_task(_hourly_comic_scan_loop())
+    try:
+        yield
+    finally:
+        stop_evt.set()
+        auto_scan_task.cancel()
 
 
 app = FastAPI(title="方隅影院 Vamos Cinema", version="1.0.0", lifespan=lifespan)
@@ -1046,44 +1064,158 @@ def _load_comic_for_access(comic_id: int, unlocked: bool) -> Any:
 
 class ComicOrderBody(BaseModel):
     content: str
+    bucket_type: str = ""
+    bucket_key: str = ""
+
+
+def _resolve_order_target_dir(bucket_type: str = "", bucket_key: str = "") -> Path:
+    priv_root = next((r for r, _lbl, priv in COMIC_ROOTS if priv), COMIC_ROOTS[-1][0])
+    bt = (bucket_type or "").strip().lower()
+    bk = (bucket_key or "").strip()
+    if bt in ("day", "year") and bk:
+        if "/" in bk or "\\" in bk or ".." in bk or bk.startswith("."):
+            raise HTTPException(status_code=400, detail="非法的目录名称")
+        target = (priv_root / bt / bk).resolve()
+        if not str(target).startswith(str(priv_root.resolve())):
+            raise HTTPException(status_code=400, detail="非法的目录路径")
+        return target
+    return priv_root
+
+
+@app.get("/api/comics/buckets")
+def api_comic_buckets(
+    x_private_token: Optional[str] = Header(default=None),
+    pt: Optional[str] = Query(default=None),
+):
+    unlocked = _unlocked(x_private_token, pt)
+    with db_session() as conn:
+        rows = conn.execute(
+            """
+            SELECT r.bucket_type, r.bucket_key, COUNT(*) AS cnt
+            FROM comic_rankings r
+            JOIN comics c ON c.id = r.comic_id
+            WHERE (? = 1 OR c.is_private = 0)
+            GROUP BY r.bucket_type, r.bucket_key
+            ORDER BY r.bucket_key DESC
+            """,
+            (int(unlocked),),
+        ).fetchall()
+        total_row = conn.execute(
+            "SELECT COUNT(*) AS cnt FROM comics WHERE (? = 1 OR is_private = 0)",
+            (int(unlocked),),
+        ).fetchone()
+
+    days = []
+    years = []
+    other_count = 0
+    for r in rows:
+        bt = r["bucket_type"]
+        bk = r["bucket_key"]
+        cnt = int(r["cnt"] or 0)
+        if bt == "day":
+            days.append({"key": bk, "label": bk, "count": cnt})
+        elif bt == "year":
+            years.append({"key": bk, "label": f"{bk}年" if bk.isdigit() else bk, "count": cnt})
+        else:
+            other_count += cnt
+
+    return {
+        "unlocked": unlocked,
+        "days": days,
+        "years": years,
+        "other_count": other_count,
+        "total_count": int(total_row["cnt"] or 0) if total_row else 0,
+    }
 
 
 @app.get("/api/comics")
 def api_list_comics(
     q: str = Query(default=""),
     sort: str = Query(default="rank"),
+    bucket_type: str = Query(default=""),
+    bucket_key: str = Query(default=""),
     x_private_token: Optional[str] = Header(default=None),
     pt: Optional[str] = Query(default=None),
 ):
     token = x_private_token or pt
     unlocked = _unlocked(x_private_token, pt)
-    where = ["(? = 1 OR c.is_private = 0)"]
-    params: list[Any] = [int(unlocked)]
-    if q.strip():
-        where.append("c.title LIKE ?")
-        params.append(f"%{q.strip()}%")
-
-    if sort == "recent":
-        order_sql = "CASE WHEN p.updated_at IS NOT NULL THEN 0 ELSE 1 END, COALESCE(p.updated_at, c.added_at) DESC, c.id DESC"
-    elif sort == "title":
-        order_sql = "c.title COLLATE NOCASE ASC, c.id ASC"
-    else:
-        order_sql = "CASE WHEN c.rank_order IS NOT NULL THEN 0 ELSE 1 END, c.rank_order ASC, c.added_at DESC, c.id DESC"
+    bt = (bucket_type or "").strip().lower()
+    bk = (bucket_key or "").strip()
 
     with db_session() as conn:
-        rows = conn.execute(
-            f"""
-            SELECT c.id, c.title, c.source_type, c.is_private, c.rank_order, c.page_count, c.file_size,
-                   c.cover_path, c.added_at, c.updated_at,
-                   COALESCE(p.page_index, 0) AS page_index,
-                   COALESCE(p.updated_at, 0) AS last_read_at
-            FROM comics c
-            LEFT JOIN comic_progress p ON p.comic_id = c.id
-            WHERE {' AND '.join(where)}
-            ORDER BY {order_sql}
-            """,
-            params,
-        ).fetchall()
+        use_bucket = bt in ("day", "year", "other")
+        if bt in ("day", "year") and not bk:
+            latest = conn.execute(
+                """
+                SELECT r.bucket_key
+                FROM comic_rankings r
+                JOIN comics c ON c.id = r.comic_id
+                WHERE r.bucket_type = ? AND (? = 1 OR c.is_private = 0)
+                GROUP BY r.bucket_key
+                ORDER BY r.bucket_key DESC
+                LIMIT 1
+                """,
+                (bt, int(unlocked)),
+            ).fetchone()
+            bk = latest["bucket_key"] if latest else ""
+
+        if use_bucket:
+            where = ["r.bucket_type = ?", "r.bucket_key = ?", "(? = 1 OR c.is_private = 0)"]
+            params: list[Any] = [bt, bk, int(unlocked)]
+            if q.strip():
+                where.append("c.title LIKE ?")
+                params.append(f"%{q.strip()}%")
+
+            if sort == "recent":
+                order_sql = "CASE WHEN p.updated_at IS NOT NULL THEN 0 ELSE 1 END, COALESCE(p.updated_at, c.added_at) DESC, c.id DESC"
+            elif sort == "title":
+                order_sql = "c.title COLLATE NOCASE ASC, c.id ASC"
+            else:
+                order_sql = "CASE WHEN r.rank_order IS NOT NULL THEN 0 ELSE 1 END, r.rank_order ASC, c.added_at DESC, c.id DESC"
+
+            rows = conn.execute(
+                f"""
+                SELECT c.id, c.title, c.source_type, c.is_private, r.rank_order AS rank_order,
+                       c.bucket_type, c.bucket_key, c.page_count, c.file_size,
+                       c.cover_path, c.added_at, c.updated_at,
+                       COALESCE(p.page_index, 0) AS page_index,
+                       COALESCE(p.updated_at, 0) AS last_read_at
+                FROM comic_rankings r
+                JOIN comics c ON c.id = r.comic_id
+                LEFT JOIN comic_progress p ON p.comic_id = c.id
+                WHERE {' AND '.join(where)}
+                ORDER BY {order_sql}
+                """,
+                params,
+            ).fetchall()
+        else:
+            where = ["(? = 1 OR c.is_private = 0)"]
+            params = [int(unlocked)]
+            if q.strip():
+                where.append("c.title LIKE ?")
+                params.append(f"%{q.strip()}%")
+
+            if sort == "recent":
+                order_sql = "CASE WHEN p.updated_at IS NOT NULL THEN 0 ELSE 1 END, COALESCE(p.updated_at, c.added_at) DESC, c.id DESC"
+            elif sort == "title":
+                order_sql = "c.title COLLATE NOCASE ASC, c.id ASC"
+            else:
+                order_sql = "CASE WHEN c.rank_order IS NOT NULL THEN 0 ELSE 1 END, c.rank_order ASC, c.added_at DESC, c.id DESC"
+
+            rows = conn.execute(
+                f"""
+                SELECT c.id, c.title, c.source_type, c.is_private, c.rank_order,
+                       c.bucket_type, c.bucket_key, c.page_count, c.file_size,
+                       c.cover_path, c.added_at, c.updated_at,
+                       COALESCE(p.page_index, 0) AS page_index,
+                       COALESCE(p.updated_at, 0) AS last_read_at
+                FROM comics c
+                LEFT JOIN comic_progress p ON p.comic_id = c.id
+                WHERE {' AND '.join(where)}
+                ORDER BY {order_sql}
+                """,
+                params,
+            ).fetchall()
 
     q_pt = f"&pt={token}" if (unlocked and token) else ""
     items = []
@@ -1097,6 +1229,8 @@ def api_list_comics(
                 "title": r["title"],
                 "source_type": r["source_type"],
                 "is_private": bool(r["is_private"]),
+                "bucket_type": r["bucket_type"],
+                "bucket_key": r["bucket_key"],
                 "rank_order": r["rank_order"],
                 "page_count": pc,
                 "file_size": r["file_size"],
@@ -1106,18 +1240,26 @@ def api_list_comics(
                 "cover_url": f"/api/comics/{r['id']}/cover?v={r['updated_at']}{q_pt}" if r["cover_path"] else "",
             }
         )
-    return {"unlocked": unlocked, "sort": sort, "items": items}
+    return {
+        "unlocked": unlocked,
+        "sort": sort,
+        "bucket_type": bt or "all",
+        "bucket_key": bk,
+        "items": items,
+    }
 
 
 @app.get("/api/comics/order")
 def api_get_comic_order(
+    bucket_type: str = Query(default=""),
+    bucket_key: str = Query(default=""),
     x_private_token: Optional[str] = Header(default=None),
     pt: Optional[str] = Query(default=None),
 ):
     if not _unlocked(x_private_token, pt):
         raise HTTPException(status_code=403, detail="请先解锁私密片库")
-    priv_root = next((r for r, _lbl, priv in COMIC_ROOTS if priv), COMIC_ROOTS[-1][0])
-    order_file = priv_root / "order.txt"
+    target_dir = _resolve_order_target_dir(bucket_type, bucket_key)
+    order_file = target_dir / "order.txt"
     content = order_file.read_text(encoding="utf-8", errors="replace") if order_file.is_file() else ""
     return {"path": str(order_file), "content": content}
 
@@ -1130,9 +1272,9 @@ def api_put_comic_order(
 ):
     if not _unlocked(x_private_token, pt):
         raise HTTPException(status_code=403, detail="请先解锁私密片库")
-    priv_root = next((r for r, _lbl, priv in COMIC_ROOTS if priv), COMIC_ROOTS[-1][0])
-    priv_root.mkdir(parents=True, exist_ok=True)
-    (priv_root / "order.txt").write_text(body.content, encoding="utf-8")
+    target_dir = _resolve_order_target_dir(body.bucket_type, body.bucket_key)
+    target_dir.mkdir(parents=True, exist_ok=True)
+    (target_dir / "order.txt").write_text(body.content, encoding="utf-8")
     res = scan_comics_library()
     return {"ok": True, **res}
 

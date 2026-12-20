@@ -10,8 +10,12 @@ import android.text.InputType
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
+import android.graphics.Typeface
+import android.view.Gravity
 import android.widget.EditText
+import android.widget.HorizontalScrollView
 import android.widget.ImageView
+import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.TextView
 import android.widget.Toast
@@ -23,6 +27,8 @@ import androidx.recyclerview.widget.GridLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import androidx.swiperefreshlayout.widget.SwipeRefreshLayout
 import cn.gxd99999.cinema.data.CinemaApi
+import cn.gxd99999.cinema.data.ComicBucket
+import cn.gxd99999.cinema.data.ComicBucketsResp
 import cn.gxd99999.cinema.data.ComicItem
 import cn.gxd99999.cinema.data.ImageLoader
 import cn.gxd99999.cinema.data.Prefs
@@ -40,8 +46,16 @@ class ComicShelfActivity : AppCompatActivity() {
     private lateinit var btnUnlockCta: View
     private lateinit var btnSort: TextView
     private lateinit var btnLock: TextView
+    private lateinit var btnModeDay: TextView
+    private lateinit var btnModeYear: TextView
+    private lateinit var btnModeAll: TextView
+    private lateinit var scrollPeriods: HorizontalScrollView
+    private lateinit var llPeriods: LinearLayout
 
     private var comicSort: String = "rank"
+    private var bucketType: String = "day"
+    private var bucketKey: String = ""
+    private var buckets: ComicBucketsResp = ComicBucketsResp(false, emptyList(), emptyList(), 0, 0)
     private var comics: List<ComicItem> = emptyList()
     private lateinit var adapter: ComicGridAdapter
 
@@ -69,6 +83,11 @@ class ComicShelfActivity : AppCompatActivity() {
         btnUnlockCta = findViewById(R.id.btn_comic_unlock_cta)
         btnSort = findViewById(R.id.btn_comic_sort)
         btnLock = findViewById(R.id.btn_comic_lock)
+        btnModeDay = findViewById(R.id.btn_mode_day)
+        btnModeYear = findViewById(R.id.btn_mode_year)
+        btnModeAll = findViewById(R.id.btn_mode_all)
+        scrollPeriods = findViewById(R.id.scroll_comic_periods)
+        llPeriods = findViewById(R.id.ll_comic_periods)
 
         swipe.setColorSchemeColors(Color.parseColor("#E5A93C"))
         swipe.setProgressBackgroundColorSchemeColor(Color.parseColor("#181E2C"))
@@ -90,7 +109,76 @@ class ComicShelfActivity : AppCompatActivity() {
         btnSort.setOnClickListener { onCycleSort() }
         btnLock.setOnClickListener { onToggleLock() }
         btnUnlockCta.setOnClickListener { showPinDialog() }
+        btnModeDay.setOnClickListener { selectBucketType("day") }
+        btnModeYear.setOnClickListener { selectBucketType("year") }
+        btnModeAll.setOnClickListener { selectBucketType("all") }
         updateSortLabel()
+        updateModeButtons()
+    }
+
+    private fun selectBucketType(nextType: String) {
+        bucketType = nextType
+        bucketKey = when (nextType) {
+            "day" -> buckets.days.firstOrNull()?.key ?: ""
+            "year" -> buckets.years.firstOrNull()?.key ?: ""
+            else -> ""
+        }
+        updateModeButtons()
+        renderPeriodPills()
+        loadComicsOnly()
+    }
+
+    private fun updateModeButtons() {
+        fun style(tv: TextView, active: Boolean) {
+            tv.setBackgroundResource(if (active) R.drawable.bg_btn_gold else R.drawable.bg_btn_dark)
+            tv.setTextColor(if (active) Color.parseColor("#090B10") else Color.parseColor("#EEF1F7"))
+            tv.setTypeface(null, if (active) Typeface.BOLD else Typeface.NORMAL)
+        }
+        btnModeDay.text = if (buckets.days.isNotEmpty()) "📅 日榜 (${buckets.days.size})" else "📅 日榜"
+        btnModeYear.text = if (buckets.years.isNotEmpty()) "🏆 年榜 (${buckets.years.size})" else "🏆 年榜"
+        btnModeAll.text = if (buckets.totalCount > 0) "全部 (${buckets.totalCount})" else "全部"
+        style(btnModeDay, bucketType == "day")
+        style(btnModeYear, bucketType == "year")
+        style(btnModeAll, bucketType == "all")
+    }
+
+    private fun renderPeriodPills() {
+        llPeriods.removeAllViews()
+        val list: List<ComicBucket> = when (bucketType) {
+            "day" -> buckets.days
+            "year" -> buckets.years
+            else -> emptyList()
+        }
+        if (list.isEmpty()) {
+            scrollPeriods.visibility = View.GONE
+            return
+        }
+        scrollPeriods.visibility = View.VISIBLE
+        val dp = resources.displayMetrics.density
+        for (b in list) {
+            val active = b.key == bucketKey
+            val tv = TextView(this).apply {
+                text = "${b.label} (${b.count})"
+                textSize = 12f
+                gravity = Gravity.CENTER
+                setPadding((12 * dp).toInt(), (6 * dp).toInt(), (12 * dp).toInt(), (6 * dp).toInt())
+                setBackgroundResource(if (active) R.drawable.bg_btn_gold else R.drawable.bg_btn_dark)
+                setTextColor(if (active) Color.parseColor("#090B10") else Color.parseColor("#EEF1F7"))
+                setTypeface(null, if (active) Typeface.BOLD else Typeface.NORMAL)
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    (32 * dp).toInt()
+                ).apply {
+                    marginEnd = (8 * dp).toInt()
+                }
+                setOnClickListener {
+                    bucketKey = b.key
+                    renderPeriodPills()
+                    loadComicsOnly()
+                }
+            }
+            llPeriods.addView(tv)
+        }
     }
 
     private fun onCycleSort() {
@@ -100,7 +188,7 @@ class ComicShelfActivity : AppCompatActivity() {
             else -> "rank"
         }
         updateSortLabel()
-        loadComics()
+        loadComicsOnly()
     }
 
     private fun updateSortLabel() {
@@ -120,24 +208,48 @@ class ComicShelfActivity : AppCompatActivity() {
         swipe.isRefreshing = true
         io.execute {
             try {
-                val (unlocked, items) = CinemaApi.getComics(this, sort = comicSort)
+                val bResp = CinemaApi.getComicBuckets(this)
+                if (!bResp.unlocked && Prefs.isPrivateUnlocked()) Prefs.lockPrivate()
+
+                var nextType = bucketType
+                var nextKey = bucketKey
+                if (nextType == "day") {
+                    if (bResp.days.isNotEmpty()) {
+                        if (bResp.days.none { it.key == nextKey }) nextKey = bResp.days.first().key
+                    } else if (bResp.years.isNotEmpty()) {
+                        nextType = "year"
+                        nextKey = bResp.years.first().key
+                    } else {
+                        nextKey = ""
+                    }
+                } else if (nextType == "year") {
+                    if (bResp.years.isNotEmpty()) {
+                        if (bResp.years.none { it.key == nextKey }) nextKey = bResp.years.first().key
+                    } else if (bResp.days.isNotEmpty()) {
+                        nextType = "day"
+                        nextKey = bResp.days.first().key
+                    } else {
+                        nextKey = ""
+                    }
+                } else {
+                    nextKey = ""
+                }
+
+                val (unlocked, items) = CinemaApi.getComics(
+                    this,
+                    sort = comicSort,
+                    bucketType = nextType,
+                    bucketKey = nextKey
+                )
                 if (!unlocked && Prefs.isPrivateUnlocked()) Prefs.lockPrivate()
                 main.post {
                     swipe.isRefreshing = false
-                    comics = items
-                    adapter.notifyDataSetChanged()
-                    btnLock.text = if (Prefs.isPrivateUnlocked()) "🔓 上锁" else "🔒 私密"
-                    if (items.isEmpty()) {
-                        emptyBox.visibility = View.VISIBLE
-                        tvEmpty.text = if (!Prefs.isPrivateUnlocked()) {
-                            "漫画位于私密目录，请先输入 PIN 码解锁查看"
-                        } else {
-                            "目录中暂无可读取的漫画（支持 ZIP/CBZ 与图片文件夹）"
-                        }
-                        btnUnlockCta.visibility = if (!Prefs.isPrivateUnlocked()) View.VISIBLE else View.GONE
-                    } else {
-                        emptyBox.visibility = View.GONE
-                    }
+                    buckets = bResp
+                    bucketType = nextType
+                    bucketKey = nextKey
+                    updateModeButtons()
+                    renderPeriodPills()
+                    applyComicsResult(items)
                 }
             } catch (e: Exception) {
                 main.post {
@@ -147,6 +259,52 @@ class ComicShelfActivity : AppCompatActivity() {
                     btnUnlockCta.visibility = View.GONE
                 }
             }
+        }
+    }
+
+    private fun loadComicsOnly() {
+        swipe.isRefreshing = true
+        val reqType = bucketType
+        val reqKey = bucketKey
+        val reqSort = comicSort
+        io.execute {
+            try {
+                val (unlocked, items) = CinemaApi.getComics(
+                    this,
+                    sort = reqSort,
+                    bucketType = reqType,
+                    bucketKey = reqKey
+                )
+                if (!unlocked && Prefs.isPrivateUnlocked()) Prefs.lockPrivate()
+                main.post {
+                    swipe.isRefreshing = false
+                    applyComicsResult(items)
+                }
+            } catch (e: Exception) {
+                main.post {
+                    swipe.isRefreshing = false
+                    emptyBox.visibility = View.VISIBLE
+                    tvEmpty.text = "加载漫画列表失败：${e.message}"
+                    btnUnlockCta.visibility = View.GONE
+                }
+            }
+        }
+    }
+
+    private fun applyComicsResult(items: List<ComicItem>) {
+        comics = items
+        adapter.notifyDataSetChanged()
+        btnLock.text = if (Prefs.isPrivateUnlocked()) "🔓 上锁" else "🔒 私密"
+        if (items.isEmpty()) {
+            emptyBox.visibility = View.VISIBLE
+            tvEmpty.text = if (!Prefs.isPrivateUnlocked()) {
+                "漫画位于私密目录，请先输入 PIN 码解锁查看"
+            } else {
+                "当前榜单暂无可读取的漫画（支持 ZIP/CBZ 与图片文件夹）"
+            }
+            btnUnlockCta.visibility = if (!Prefs.isPrivateUnlocked()) View.VISIBLE else View.GONE
+        } else {
+            emptyBox.visibility = View.GONE
         }
     }
 
