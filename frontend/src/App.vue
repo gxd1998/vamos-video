@@ -109,7 +109,9 @@
         <div class="section-header" style="flex-wrap:wrap">
           <div style="display:flex;align-items:baseline;gap:12px">
             <h2>{{ comicSectionTitle }}</h2>
-            <span class="section-sub">共 {{ comics.length }} 部 · 每小时自动扫描</span>
+            <span class="section-sub">
+              共 {{ comicTotal }} 部<template v-if="comicTotalPages > 1"> · 第 {{ comicPage }} / {{ comicTotalPages }} 页</template> · 每小时自动扫描
+            </span>
           </div>
           <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
             <button class="btn" :class="{ 'btn-primary': comicSort === 'rank' }" @click="setComicSort('rank')">
@@ -218,6 +220,34 @@
               </div>
             </div>
           </div>
+        </div>
+
+        <!-- Comic Pagination Bar -->
+        <div
+          v-if="comicTotalPages > 1"
+          style="display:flex;justify-content:center;align-items:center;gap:8px;flex-wrap:wrap;margin-top:26px;padding-bottom:12px"
+        >
+          <button class="btn" :disabled="comicPage <= 1" @click="goComicPage(comicPage - 1)">
+            ← 上一页
+          </button>
+          <template v-for="(p, idx) in comicPageNumbers" :key="`${p}-${idx}`">
+            <span v-if="p === '...'" style="color:var(--muted);padding:0 4px">…</span>
+            <button
+              v-else
+              class="btn"
+              :class="{ 'btn-primary': p === comicPage }"
+              style="min-width:38px"
+              @click="goComicPage(p)"
+            >
+              {{ p }}
+            </button>
+          </template>
+          <button class="btn" :disabled="comicPage >= comicTotalPages" @click="goComicPage(comicPage + 1)">
+            下一页 →
+          </button>
+          <span class="section-sub" style="margin-left:6px">
+            共 {{ comicTotal }} 部（每页 {{ comicPageSize }} 部）
+          </span>
         </div>
       </section>
 
@@ -345,6 +375,10 @@ const comics = ref([])
 const comicBuckets = ref({ days: [], years: [], other_count: 0, total_count: 0 })
 const comicBucketType = ref('day')
 const comicBucketKey = ref('')
+const comicPage = ref(1)
+const comicPageSize = 20
+const comicTotal = ref(0)
+const comicTotalPages = ref(1)
 const activeComic = ref(null)
 const comicSort = ref('rank')
 const comicOrderOpen = ref(false)
@@ -387,6 +421,20 @@ const comicSectionTitle = computed(() => {
     return `年榜 · ${/^\d+$/.test(comicBucketKey.value) ? comicBucketKey.value + '年' : comicBucketKey.value}`
   }
   return '全部漫画'
+})
+
+const comicPageNumbers = computed(() => {
+  const total = comicTotalPages.value
+  const cur = comicPage.value
+  if (total <= 7) return Array.from({ length: total }, (_, i) => i + 1)
+  const out = [1]
+  const start = Math.max(2, cur - 1)
+  const end = Math.min(total - 1, cur + 1)
+  if (start > 2) out.push('...')
+  for (let i = start; i <= end; i++) out.push(i)
+  if (end < total - 1) out.push('...')
+  out.push(total)
+  return out
 })
 
 function showToast(msg) {
@@ -445,7 +493,11 @@ async function loadComicBuckets() {
 
 async function loadComics() {
   try {
-    const params = new URLSearchParams({ sort: comicSort.value })
+    const params = new URLSearchParams({
+      sort: comicSort.value,
+      page: String(comicPage.value),
+      page_size: String(comicPageSize),
+    })
     const q = searchQuery.value.trim()
     if (q) {
       params.set('q', q)
@@ -458,16 +510,31 @@ async function loadComics() {
     }
     const res = await apiFetch(`/api/comics?${params.toString()}`)
     comics.value = res.items || []
+    comicTotal.value = Number(res.total ?? comics.value.length)
+    comicTotalPages.value = Math.max(1, Number(res.total_pages ?? 1))
+    comicPage.value = Math.min(Math.max(1, Number(res.page ?? comicPage.value)), comicTotalPages.value)
     if (!q && (comicBucketType.value === 'day' || comicBucketType.value === 'year') && res.bucket_key) {
       comicBucketKey.value = res.bucket_key
     }
   } catch {
     comics.value = []
+    comicTotal.value = 0
+    comicTotalPages.value = 1
   }
+}
+
+function goComicPage(nextPage) {
+  const clamped = Math.min(Math.max(1, nextPage), comicTotalPages.value)
+  if (clamped === comicPage.value) return
+  comicPage.value = clamped
+  loadComics().then(() => {
+    window.scrollTo({ top: 0, behavior: 'smooth' })
+  })
 }
 
 function selectComicBucketType(nextType) {
   comicBucketType.value = nextType
+  comicPage.value = 1
   if (nextType === 'day') {
     comicBucketKey.value = comicBuckets.value.days[0]?.key || ''
   } else if (nextType === 'year') {
@@ -480,11 +547,13 @@ function selectComicBucketType(nextType) {
 
 function selectComicBucketKey(nextKey) {
   comicBucketKey.value = nextKey
+  comicPage.value = 1
   loadComics()
 }
 
 function setComicSort(nextSort) {
   comicSort.value = nextSort
+  comicPage.value = 1
   loadComics()
 }
 
@@ -562,8 +631,10 @@ async function loadItems() {
 function debouncedLoadItems() {
   clearTimeout(searchTimer)
   searchTimer = setTimeout(() => {
-    if (activeLib.value === 'comics') loadComics()
-    else if (activeLib.value !== 'livetv') loadItems()
+    if (activeLib.value === 'comics') {
+      comicPage.value = 1
+      loadComics()
+    } else if (activeLib.value !== 'livetv') loadItems()
   }, 240)
 }
 

@@ -178,4 +178,50 @@
             </LinearLayout>
         </FrameLayout>
     </androidx.swiperefreshlayout.widget.SwipeRefreshLayout>
+
+    <!-- Bottom Pagination Bar -->
+    <LinearLayout
+        android:id="@+id/ll_comic_pager"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:background="#121722"
+        android:gravity="center_vertical"
+        android:orientation="horizontal"
+        android:paddingHorizontal="14dp"
+        android:paddingVertical="10dp"
+        android:visibility="gone">
+
+        <TextView
+            android:id="@+id/btn_comic_prev"
+            android:layout_width="wrap_content"
+            android:layout_height="36dp"
+            android:background="@drawable/bg_btn_dark"
+            android:gravity="center"
+            android:paddingHorizontal="14dp"
+            android:text="← 上一页"
+            android:textColor="@color/text_primary"
+            android:textSize="13sp" />
+
+        <TextView
+            android:id="@+id/tv_comic_page_info"
+            android:layout_width="0dp"
+            android:layout_height="36dp"
+            android:layout_weight="1"
+            android:gravity="center"
+            android:text="第 1 / 1 页"
+            android:textColor="@color/accent_gold"
+            android:textSize="13sp"
+            android:textStyle="bold" />
+
+        <TextView
+            android:id="@+id/btn_comic_next"
+            android:layout_width="wrap_content"
+            android:layout_height="36dp"
+            android:background="@drawable/bg_btn_dark"
+            android:gravity="center"
+            android:paddingHorizontal="14dp"
+            android:text="下一页 →"
+            android:textColor="@color/text_primary"
+            android:textSize="13sp" />
+    </LinearLayout>
 </LinearLayout>

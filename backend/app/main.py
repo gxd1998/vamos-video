@@ -1134,6 +1134,8 @@ def api_list_comics(
     sort: str = Query(default="rank"),
     bucket_type: str = Query(default=""),
     bucket_key: str = Query(default=""),
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=20, ge=0, le=200),
     x_private_token: Optional[str] = Header(default=None),
     pt: Optional[str] = Query(default=None),
 ):
@@ -1165,6 +1167,7 @@ def api_list_comics(
             if q.strip():
                 where.append("c.title LIKE ?")
                 params.append(f"%{q.strip()}%")
+            where_sql = " AND ".join(where)
 
             if sort == "recent":
                 order_sql = "CASE WHEN p.updated_at IS NOT NULL THEN 0 ELSE 1 END, COALESCE(p.updated_at, c.added_at) DESC, c.id DESC"
@@ -1172,6 +1175,24 @@ def api_list_comics(
                 order_sql = "c.title COLLATE NOCASE ASC, c.id ASC"
             else:
                 order_sql = "CASE WHEN r.rank_order IS NOT NULL THEN 0 ELSE 1 END, r.rank_order ASC, c.added_at DESC, c.id DESC"
+
+            total = int(
+                conn.execute(
+                    f"SELECT COUNT(*) AS cnt FROM comic_rankings r JOIN comics c ON c.id = r.comic_id WHERE {where_sql}",
+                    params,
+                ).fetchone()["cnt"]
+                or 0
+            )
+            if page_size > 0:
+                total_pages = max(1, (total + page_size - 1) // page_size)
+                cur_page = min(page, total_pages)
+                limit_sql = " LIMIT ? OFFSET ?"
+                q_params = [*params, page_size, (cur_page - 1) * page_size]
+            else:
+                total_pages = 1
+                cur_page = 1
+                limit_sql = ""
+                q_params = params
 
             rows = conn.execute(
                 f"""
@@ -1183,10 +1204,10 @@ def api_list_comics(
                 FROM comic_rankings r
                 JOIN comics c ON c.id = r.comic_id
                 LEFT JOIN comic_progress p ON p.comic_id = c.id
-                WHERE {' AND '.join(where)}
-                ORDER BY {order_sql}
+                WHERE {where_sql}
+                ORDER BY {order_sql}{limit_sql}
                 """,
-                params,
+                q_params,
             ).fetchall()
         else:
             where = ["(? = 1 OR c.is_private = 0)"]
@@ -1194,6 +1215,7 @@ def api_list_comics(
             if q.strip():
                 where.append("c.title LIKE ?")
                 params.append(f"%{q.strip()}%")
+            where_sql = " AND ".join(where)
 
             if sort == "recent":
                 order_sql = "CASE WHEN p.updated_at IS NOT NULL THEN 0 ELSE 1 END, COALESCE(p.updated_at, c.added_at) DESC, c.id DESC"
@@ -1201,6 +1223,24 @@ def api_list_comics(
                 order_sql = "c.title COLLATE NOCASE ASC, c.id ASC"
             else:
                 order_sql = "CASE WHEN c.rank_order IS NOT NULL THEN 0 ELSE 1 END, c.rank_order ASC, c.added_at DESC, c.id DESC"
+
+            total = int(
+                conn.execute(
+                    f"SELECT COUNT(*) AS cnt FROM comics c WHERE {where_sql}",
+                    params,
+                ).fetchone()["cnt"]
+                or 0
+            )
+            if page_size > 0:
+                total_pages = max(1, (total + page_size - 1) // page_size)
+                cur_page = min(page, total_pages)
+                limit_sql = " LIMIT ? OFFSET ?"
+                q_params = [*params, page_size, (cur_page - 1) * page_size]
+            else:
+                total_pages = 1
+                cur_page = 1
+                limit_sql = ""
+                q_params = params
 
             rows = conn.execute(
                 f"""
@@ -1211,10 +1251,10 @@ def api_list_comics(
                        COALESCE(p.updated_at, 0) AS last_read_at
                 FROM comics c
                 LEFT JOIN comic_progress p ON p.comic_id = c.id
-                WHERE {' AND '.join(where)}
-                ORDER BY {order_sql}
+                WHERE {where_sql}
+                ORDER BY {order_sql}{limit_sql}
                 """,
-                params,
+                q_params,
             ).fetchall()
 
     q_pt = f"&pt={token}" if (unlocked and token) else ""
@@ -1245,6 +1285,10 @@ def api_list_comics(
         "sort": sort,
         "bucket_type": bt or "all",
         "bucket_key": bk,
+        "page": cur_page,
+        "page_size": page_size,
+        "total": total,
+        "total_pages": total_pages,
         "items": items,
     }
 

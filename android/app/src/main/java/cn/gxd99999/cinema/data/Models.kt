@@ -122,6 +122,15 @@ data class ComicBucketsResp(
     val totalCount: Int
 )
 
+data class ComicPageResp(
+    val unlocked: Boolean,
+    val page: Int,
+    val pageSize: Int,
+    val total: Int,
+    val totalPages: Int,
+    val items: List<ComicItem>
+)
+
 data class ComicItem(
     val id: Int,
     val title: String,

@@ -30,6 +30,7 @@ import cn.gxd99999.cinema.data.CinemaApi
 import cn.gxd99999.cinema.data.ComicBucket
 import cn.gxd99999.cinema.data.ComicBucketsResp
 import cn.gxd99999.cinema.data.ComicItem
+import cn.gxd99999.cinema.data.ComicPageResp
 import cn.gxd99999.cinema.data.ImageLoader
 import cn.gxd99999.cinema.data.Prefs
 import java.util.concurrent.Executors
@@ -51,10 +52,18 @@ class ComicShelfActivity : AppCompatActivity() {
     private lateinit var btnModeAll: TextView
     private lateinit var scrollPeriods: HorizontalScrollView
     private lateinit var llPeriods: LinearLayout
+    private lateinit var llPager: View
+    private lateinit var btnPrev: TextView
+    private lateinit var btnNext: TextView
+    private lateinit var tvPageInfo: TextView
 
     private var comicSort: String = "rank"
     private var bucketType: String = "day"
     private var bucketKey: String = ""
+    private var currentPage: Int = 1
+    private var totalPages: Int = 1
+    private var totalCount: Int = 0
+    private val pageSize: Int = 20
     private var buckets: ComicBucketsResp = ComicBucketsResp(false, emptyList(), emptyList(), 0, 0)
     private var comics: List<ComicItem> = emptyList()
     private lateinit var adapter: ComicGridAdapter
@@ -88,6 +97,10 @@ class ComicShelfActivity : AppCompatActivity() {
         btnModeAll = findViewById(R.id.btn_mode_all)
         scrollPeriods = findViewById(R.id.scroll_comic_periods)
         llPeriods = findViewById(R.id.ll_comic_periods)
+        llPager = findViewById(R.id.ll_comic_pager)
+        btnPrev = findViewById(R.id.btn_comic_prev)
+        btnNext = findViewById(R.id.btn_comic_next)
+        tvPageInfo = findViewById(R.id.tv_comic_page_info)
 
         swipe.setColorSchemeColors(Color.parseColor("#E5A93C"))
         swipe.setProgressBackgroundColorSchemeColor(Color.parseColor("#181E2C"))
@@ -112,12 +125,36 @@ class ComicShelfActivity : AppCompatActivity() {
         btnModeDay.setOnClickListener { selectBucketType("day") }
         btnModeYear.setOnClickListener { selectBucketType("year") }
         btnModeAll.setOnClickListener { selectBucketType("all") }
+        btnPrev.setOnClickListener { goPage(currentPage - 1) }
+        btnNext.setOnClickListener { goPage(currentPage + 1) }
+        tvPageInfo.setOnClickListener { showPageJumpDialog() }
         updateSortLabel()
         updateModeButtons()
     }
 
+    private fun goPage(nextPage: Int) {
+        val clamped = nextPage.coerceIn(1, totalPages)
+        if (clamped == currentPage) return
+        currentPage = clamped
+        loadComicsOnly(scrollToTop = true)
+    }
+
+    private fun showPageJumpDialog() {
+        if (totalPages <= 1) return
+        val labels = Array(totalPages) { i -> "第 ${i + 1} 页" }
+        AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle("跳转到指定页（共 $totalPages 页 · $totalCount 部）")
+            .setSingleChoiceItems(labels, (currentPage - 1).coerceIn(0, totalPages - 1)) { dialog, which ->
+                dialog.dismiss()
+                goPage(which + 1)
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
     private fun selectBucketType(nextType: String) {
         bucketType = nextType
+        currentPage = 1
         bucketKey = when (nextType) {
             "day" -> buckets.days.firstOrNull()?.key ?: ""
             "year" -> buckets.years.firstOrNull()?.key ?: ""
@@ -125,7 +162,7 @@ class ComicShelfActivity : AppCompatActivity() {
         }
         updateModeButtons()
         renderPeriodPills()
-        loadComicsOnly()
+        loadComicsOnly(scrollToTop = true)
     }
 
     private fun updateModeButtons() {
@@ -173,8 +210,9 @@ class ComicShelfActivity : AppCompatActivity() {
                 }
                 setOnClickListener {
                     bucketKey = b.key
+                    currentPage = 1
                     renderPeriodPills()
-                    loadComicsOnly()
+                    loadComicsOnly(scrollToTop = true)
                 }
             }
             llPeriods.addView(tv)
@@ -187,8 +225,9 @@ class ComicShelfActivity : AppCompatActivity() {
             "recent" -> "title"
             else -> "rank"
         }
+        currentPage = 1
         updateSortLabel()
-        loadComicsOnly()
+        loadComicsOnly(scrollToTop = true)
     }
 
     private fun updateSortLabel() {
@@ -235,13 +274,15 @@ class ComicShelfActivity : AppCompatActivity() {
                     nextKey = ""
                 }
 
-                val (unlocked, items) = CinemaApi.getComics(
+                val pageResp = CinemaApi.getComics(
                     this,
                     sort = comicSort,
                     bucketType = nextType,
-                    bucketKey = nextKey
+                    bucketKey = nextKey,
+                    page = currentPage,
+                    pageSize = pageSize
                 )
-                if (!unlocked && Prefs.isPrivateUnlocked()) Prefs.lockPrivate()
+                if (!pageResp.unlocked && Prefs.isPrivateUnlocked()) Prefs.lockPrivate()
                 main.post {
                     swipe.isRefreshing = false
                     buckets = bResp
@@ -249,11 +290,12 @@ class ComicShelfActivity : AppCompatActivity() {
                     bucketKey = nextKey
                     updateModeButtons()
                     renderPeriodPills()
-                    applyComicsResult(items)
+                    applyComicsResult(pageResp, scrollToTop = false)
                 }
             } catch (e: Exception) {
                 main.post {
                     swipe.isRefreshing = false
+                    llPager.visibility = View.GONE
                     emptyBox.visibility = View.VISIBLE
                     tvEmpty.text = "加载漫画列表失败：${e.message}"
                     btnUnlockCta.visibility = View.GONE
@@ -262,27 +304,31 @@ class ComicShelfActivity : AppCompatActivity() {
         }
     }
 
-    private fun loadComicsOnly() {
+    private fun loadComicsOnly(scrollToTop: Boolean = false) {
         swipe.isRefreshing = true
         val reqType = bucketType
         val reqKey = bucketKey
         val reqSort = comicSort
+        val reqPage = currentPage
         io.execute {
             try {
-                val (unlocked, items) = CinemaApi.getComics(
+                val pageResp = CinemaApi.getComics(
                     this,
                     sort = reqSort,
                     bucketType = reqType,
-                    bucketKey = reqKey
+                    bucketKey = reqKey,
+                    page = reqPage,
+                    pageSize = pageSize
                 )
-                if (!unlocked && Prefs.isPrivateUnlocked()) Prefs.lockPrivate()
+                if (!pageResp.unlocked && Prefs.isPrivateUnlocked()) Prefs.lockPrivate()
                 main.post {
                     swipe.isRefreshing = false
-                    applyComicsResult(items)
+                    applyComicsResult(pageResp, scrollToTop = scrollToTop)
                 }
             } catch (e: Exception) {
                 main.post {
                     swipe.isRefreshing = false
+                    llPager.visibility = View.GONE
                     emptyBox.visibility = View.VISIBLE
                     tvEmpty.text = "加载漫画列表失败：${e.message}"
                     btnUnlockCta.visibility = View.GONE
@@ -291,11 +337,27 @@ class ComicShelfActivity : AppCompatActivity() {
         }
     }
 
-    private fun applyComicsResult(items: List<ComicItem>) {
-        comics = items
+    private fun applyComicsResult(resp: ComicPageResp, scrollToTop: Boolean) {
+        comics = resp.items
+        currentPage = resp.page
+        totalPages = resp.totalPages
+        totalCount = resp.total
         adapter.notifyDataSetChanged()
+        if (scrollToTop && comics.isNotEmpty()) {
+            rv.scrollToPosition(0)
+        }
         btnLock.text = if (Prefs.isPrivateUnlocked()) "🔓 上锁" else "🔒 私密"
-        if (items.isEmpty()) {
+        if (totalPages > 1) {
+            llPager.visibility = View.VISIBLE
+            tvPageInfo.text = "第 $currentPage / $totalPages 页 · 共 $totalCount 部 ▾"
+            btnPrev.isEnabled = currentPage > 1
+            btnPrev.alpha = if (currentPage > 1) 1.0f else 0.4f
+            btnNext.isEnabled = currentPage < totalPages
+            btnNext.alpha = if (currentPage < totalPages) 1.0f else 0.4f
+        } else {
+            llPager.visibility = View.GONE
+        }
+        if (resp.items.isEmpty()) {
             emptyBox.visibility = View.VISIBLE
             tvEmpty.text = if (!Prefs.isPrivateUnlocked()) {
                 "漫画位于私密目录，请先输入 PIN 码解锁查看"

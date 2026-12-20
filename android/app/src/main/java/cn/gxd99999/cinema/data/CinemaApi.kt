@@ -301,9 +301,11 @@ object CinemaApi {
         query: String = "",
         sort: String = "rank",
         bucketType: String = "",
-        bucketKey: String = ""
-    ): Pair<Boolean, List<ComicItem>> {
-        val sb = StringBuilder("/api/comics?sort=${URLEncoder.encode(sort, "UTF-8")}")
+        bucketKey: String = "",
+        page: Int = 1,
+        pageSize: Int = 20
+    ): ComicPageResp {
+        val sb = StringBuilder("/api/comics?sort=${URLEncoder.encode(sort, "UTF-8")}&page=$page&page_size=$pageSize")
         if (query.isNotBlank()) {
             sb.append("&q=${URLEncoder.encode(query.trim(), "UTF-8")}")
         }
@@ -335,7 +337,14 @@ object CinemaApi {
                 )
             )
         }
-        return unlocked to list
+        return ComicPageResp(
+            unlocked = unlocked,
+            page = obj.optInt("page", page).coerceAtLeast(1),
+            pageSize = obj.optInt("page_size", pageSize),
+            total = obj.optInt("total", list.size),
+            totalPages = obj.optInt("total_pages", 1).coerceAtLeast(1),
+            items = list
+        )
     }
 
     fun saveComicProgress(ctx: Context, comicId: Int, pageIndex: Int) {
