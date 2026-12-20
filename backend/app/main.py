@@ -16,6 +16,7 @@ from fastapi.responses import FileResponse, PlainTextResponse, Response, Streami
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
+from .comics import read_comic_page, scan_comics_library, trigger_comic_scan_async
 from .config import COVERS_DIR, LIB_BY_KEY, MEDIA_ROOT, WEB_DIR
 from .db import db_session, get_setting, init_db, set_setting
 from .media_utils import (
@@ -45,6 +46,7 @@ async def lifespan(_app: FastAPI):
     check_nvenc_available()
     check_vaapi_available()
     trigger_scan_async(generate_thumbs=True)
+    trigger_comic_scan_async()
     yield
 
 
@@ -214,6 +216,7 @@ def api_health():
 @app.post("/api/scan")
 def api_trigger_scan():
     started = trigger_scan_async(generate_thumbs=True)
+    trigger_comic_scan_async()
     return {"started": started, "status": get_scan_status()}
 
 
@@ -1007,6 +1010,177 @@ def api_delete_progress(
     with db_session() as conn:
         conn.execute("DELETE FROM play_progress WHERE file_id = ?", (file_id,))
     return {"ok": True}
+
+
+# ---------- Local Comics Module ----------
+
+class ComicProgressBody(BaseModel):
+    page_index: int
+
+
+def _load_comic_for_access(comic_id: int, unlocked: bool) -> Any:
+    with db_session() as conn:
+        row = conn.execute("SELECT * FROM comics WHERE id = ?", (comic_id,)).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="漫画不存在")
+    if row["is_private"] and not unlocked:
+        raise HTTPException(status_code=403, detail="私密片库未解锁")
+    return row
+
+
+@app.get("/api/comics")
+def api_list_comics(
+    q: str = Query(default=""),
+    x_private_token: Optional[str] = Header(default=None),
+    pt: Optional[str] = Query(default=None),
+):
+    token = x_private_token or pt
+    unlocked = _unlocked(x_private_token, pt)
+    where = ["(? = 1 OR c.is_private = 0)"]
+    params: list[Any] = [int(unlocked)]
+    if q.strip():
+        where.append("c.title LIKE ?")
+        params.append(f"%{q.strip()}%")
+
+    with db_session() as conn:
+        rows = conn.execute(
+            f"""
+            SELECT c.id, c.title, c.source_type, c.is_private, c.page_count, c.file_size,
+                   c.cover_path, c.added_at, c.updated_at,
+                   COALESCE(p.page_index, 0) AS page_index,
+                   COALESCE(p.updated_at, 0) AS last_read_at
+            FROM comics c
+            LEFT JOIN comic_progress p ON p.comic_id = c.id
+            WHERE {' AND '.join(where)}
+            ORDER BY CASE WHEN p.updated_at IS NOT NULL THEN 0 ELSE 1 END,
+                     COALESCE(p.updated_at, c.added_at) DESC, c.id DESC
+            """,
+            params,
+        ).fetchall()
+
+    q_pt = f"&pt={token}" if (unlocked and token) else ""
+    items = []
+    for r in rows:
+        pc = int(r["page_count"] or 0)
+        pi = int(r["page_index"] or 0)
+        pct = round(min(100.0, ((pi + 1) / pc) * 100.0), 1) if pc > 0 and r["last_read_at"] > 0 else 0.0
+        items.append(
+            {
+                "id": r["id"],
+                "title": r["title"],
+                "source_type": r["source_type"],
+                "is_private": bool(r["is_private"]),
+                "page_count": pc,
+                "file_size": r["file_size"],
+                "page_index": pi,
+                "percent": pct,
+                "last_read_at": r["last_read_at"],
+                "cover_url": f"/api/comics/{r['id']}/cover?v={r['updated_at']}{q_pt}" if r["cover_path"] else "",
+            }
+        )
+    return {"unlocked": unlocked, "items": items}
+
+
+@app.get("/api/comics/{comic_id}")
+def api_comic_detail(
+    comic_id: int,
+    x_private_token: Optional[str] = Header(default=None),
+    pt: Optional[str] = Query(default=None),
+):
+    token = x_private_token or pt
+    unlocked = _unlocked(x_private_token, pt)
+    row = _load_comic_for_access(comic_id, unlocked)
+    with db_session() as conn:
+        prog = conn.execute("SELECT page_index, updated_at FROM comic_progress WHERE comic_id = ?", (comic_id,)).fetchone()
+    q_pt = f"&pt={token}" if (unlocked and token) else ""
+    return {
+        "id": row["id"],
+        "title": row["title"],
+        "source_type": row["source_type"],
+        "is_private": bool(row["is_private"]),
+        "page_count": row["page_count"],
+        "file_size": row["file_size"],
+        "page_index": int(prog["page_index"]) if prog else 0,
+        "last_read_at": int(prog["updated_at"]) if prog else 0,
+        "cover_url": f"/api/comics/{row['id']}/cover?v={row['updated_at']}{q_pt}" if row["cover_path"] else "",
+    }
+
+
+@app.get("/api/comics/{comic_id}/cover")
+def api_comic_cover(
+    comic_id: int,
+    x_private_token: Optional[str] = Header(default=None),
+    pt: Optional[str] = Query(default=None),
+):
+    unlocked = _unlocked(x_private_token, pt)
+    row = _load_comic_for_access(comic_id, unlocked)
+    if not row["cover_path"] or not Path(row["cover_path"]).exists():
+        raise HTTPException(status_code=404)
+    return FileResponse(row["cover_path"], headers={"Cache-Control": "public, max-age=86400"})
+
+
+@app.get("/api/comics/{comic_id}/page/{page_idx}")
+async def api_comic_page(
+    comic_id: int,
+    page_idx: int,
+    w: int = Query(default=0, ge=0, le=2400),
+    x_private_token: Optional[str] = Header(default=None),
+    pt: Optional[str] = Query(default=None),
+):
+    unlocked = _unlocked(x_private_token, pt)
+    row = _load_comic_for_access(comic_id, unlocked)
+    pages = json.loads(row["pages_json"] or "[]")
+    if page_idx < 0 or page_idx >= len(pages):
+        raise HTTPException(status_code=404, detail="页码超出范围")
+    try:
+        data, mime = await asyncio.to_thread(
+            read_comic_page, row["source_type"], row["abs_path"], pages[page_idx], w
+        )
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="漫画页面不存在")
+    return Response(
+        content=data,
+        media_type=mime,
+        headers={"Cache-Control": "public, max-age=86400"},
+    )
+
+
+@app.post("/api/comics/{comic_id}/progress")
+def api_save_comic_progress(
+    comic_id: int,
+    body: ComicProgressBody,
+    x_private_token: Optional[str] = Header(default=None),
+    pt: Optional[str] = Query(default=None),
+):
+    unlocked = _unlocked(x_private_token, pt)
+    row = _load_comic_for_access(comic_id, unlocked)
+    idx = max(0, min(max(0, int(row["page_count"]) - 1), int(body.page_index)))
+    with db_session() as conn:
+        conn.execute(
+            """
+            INSERT INTO comic_progress(comic_id, page_index, updated_at)
+            VALUES(?, ?, ?)
+            ON CONFLICT(comic_id) DO UPDATE SET page_index=excluded.page_index, updated_at=excluded.updated_at
+            """,
+            (comic_id, idx, int(time.time())),
+        )
+    return {"ok": True, "page_index": idx}
+
+
+@app.post("/api/comics/scan")
+def api_scan_comics():
+    return scan_comics_library()
+
+
+# ---------- Reserved Live TV (IPTV) Slot ----------
+
+@app.get("/api/live/status")
+def api_live_tv_status():
+    return {
+        "ready": False,
+        "channels": [],
+        "message": "电视直播模块已预留，后续支持导入 M3U 直播源（央视 / 河南卫视等）",
+    }
 
 
 # ---------- Static Web Frontend ----------

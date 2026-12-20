@@ -15,6 +15,7 @@ object Prefs {
     private const val KEY_WAN_QUALITY = "wan_quality" // 720p | 480p | 360p | original
     private const val KEY_FEED_LIBS = "feed_libs" // comma-separated keys, empty = all visible
     private const val KEY_FEED_SHUFFLE = "feed_shuffle"
+    private const val KEY_COMIC_MODE = "comic_mode" // scroll | paged
 
     const val DEFAULT_LAN_URL = "http://192.168.1.6:8095"
     const val DEFAULT_WAN_URL = "https://video.gxd99999.cn"
@@ -122,6 +123,12 @@ object Prefs {
 
     fun setFeedShuffle(ctx: Context, shuffle: Boolean) {
         sp(ctx).edit().putBoolean(KEY_FEED_SHUFFLE, shuffle).apply()
+    }
+
+    fun getComicMode(ctx: Context): String = sp(ctx).getString(KEY_COMIC_MODE, "scroll") ?: "scroll"
+
+    fun setComicMode(ctx: Context, mode: String) {
+        sp(ctx).edit().putString(KEY_COMIC_MODE, mode).apply()
     }
 
     fun isTvMode(ctx: Context): Boolean {

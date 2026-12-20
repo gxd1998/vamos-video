@@ -2,11 +2,11 @@ import sqlite3
 from contextlib import contextmanager
 from typing import Iterator
 
-from .config import COVERS_DIR, DATA_DIR, DB_PATH, SUBS_CACHE_DIR, THUMBS_DIR
+from .config import COMIC_COVERS_DIR, COVERS_DIR, DATA_DIR, DB_PATH, SUBS_CACHE_DIR, THUMBS_DIR
 
 
 def ensure_dirs() -> None:
-    for d in (DATA_DIR, THUMBS_DIR, COVERS_DIR, SUBS_CACHE_DIR):
+    for d in (DATA_DIR, THUMBS_DIR, COVERS_DIR, COMIC_COVERS_DIR, SUBS_CACHE_DIR):
         d.mkdir(parents=True, exist_ok=True)
 
 
@@ -99,9 +99,32 @@ def init_db() -> None:
                 value TEXT NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS comics (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                comic_key TEXT UNIQUE NOT NULL,
+                title TEXT NOT NULL,
+                source_type TEXT NOT NULL,
+                abs_path TEXT NOT NULL,
+                is_private INTEGER NOT NULL DEFAULT 0,
+                page_count INTEGER NOT NULL DEFAULT 0,
+                file_size INTEGER NOT NULL DEFAULT 0,
+                mtime INTEGER NOT NULL DEFAULT 0,
+                cover_path TEXT NOT NULL DEFAULT '',
+                pages_json TEXT NOT NULL DEFAULT '[]',
+                added_at INTEGER NOT NULL DEFAULT 0,
+                updated_at INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS comic_progress (
+                comic_id INTEGER PRIMARY KEY REFERENCES comics(id) ON DELETE CASCADE,
+                page_index INTEGER NOT NULL DEFAULT 0,
+                updated_at INTEGER NOT NULL DEFAULT 0
+            );
+
             CREATE INDEX IF NOT EXISTS idx_items_lib ON media_items(library_key, is_private);
             CREATE INDEX IF NOT EXISTS idx_files_item ON media_files(item_id, season_num, episode_num);
             CREATE INDEX IF NOT EXISTS idx_progress_updated ON play_progress(updated_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_comics_private ON comics(is_private, added_at DESC);
             """
         )
 

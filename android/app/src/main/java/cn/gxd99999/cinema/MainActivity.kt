@@ -102,6 +102,12 @@ class MainActivity : AppCompatActivity() {
         findViewById<View>(R.id.tab_phone_feed).setOnClickListener {
             startActivity(Intent(this, FeedActivity::class.java))
         }
+        findViewById<View>(R.id.tab_phone_comics).setOnClickListener {
+            startActivity(Intent(this, ComicShelfActivity::class.java))
+        }
+        findViewById<View>(R.id.tab_phone_livetv).setOnClickListener {
+            showLiveTvComingSoonDialog()
+        }
 
         val etSearch = findViewById<EditText>(R.id.et_phone_search)
         etSearch.addTextChangedListener(object : TextWatcher {
@@ -121,6 +127,13 @@ class MainActivity : AppCompatActivity() {
         gridAdapter = MediaGridAdapter(isTv = true) { openDetail(it.id) }
         rvGrid.adapter = gridAdapter
 
+        val tvLive = findViewById<TextView>(R.id.tv_nav_livetv)
+        tvLive.setOnClickListener { showLiveTvComingSoonDialog() }
+        tvLive.setOnFocusChangeListener { v, hasFocus ->
+            (v as TextView).setTextColor(
+                if (hasFocus) Color.parseColor("#090B10") else Color.parseColor("#9AA4B8")
+            )
+        }
         val tvNet = findViewById<TextView>(R.id.tv_nav_net)
         tvNet.setOnClickListener { quickToggleNetwork() }
         tvNet.setOnFocusChangeListener { v, hasFocus ->
@@ -212,7 +225,14 @@ class MainActivity : AppCompatActivity() {
             renderPhoneChips()
             renderPhoneContinue()
         } else {
-            val tvNet = findViewById<TextView>(R.id.tv_nav_net)
+            val tvLive = findViewById<TextView>(R.id.tv_nav_livetv)
+        tvLive.setOnClickListener { showLiveTvComingSoonDialog() }
+        tvLive.setOnFocusChangeListener { v, hasFocus ->
+            (v as TextView).setTextColor(
+                if (hasFocus) Color.parseColor("#090B10") else Color.parseColor("#9AA4B8")
+            )
+        }
+        val tvNet = findViewById<TextView>(R.id.tv_nav_net)
             val mode = Prefs.getNetMode(this)
             tvNet.text = when (mode) {
                 "wan" -> "🌐  外网模式"
@@ -510,6 +530,14 @@ class MainActivity : AppCompatActivity() {
                     loadAllData()
                 }
             }
+            .show()
+    }
+
+    private fun showLiveTvComingSoonDialog() {
+        AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle("📺 电视直播（已预留模块）")
+            .setMessage("这里已为你预留 IPTV 直播入口，后续接入标准 M3U 直播源即可直接观看央视 CCTV、河南卫视及各省卫视，并支持电视遥控器上下键换台。")
+            .setPositiveButton("知道了", null)
             .show()
     }
 

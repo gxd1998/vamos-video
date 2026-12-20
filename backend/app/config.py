@@ -18,7 +18,15 @@ WEB_DIR = Path(os.getenv("CINEMA_WEB_DIR", "/data/vamos-cinema/web"))
 DB_PATH = DATA_DIR / "cinema.db"
 THUMBS_DIR = DATA_DIR / "thumbs"
 COVERS_DIR = DATA_DIR / "covers"
+COMIC_COVERS_DIR = DATA_DIR / "comic_covers"
 SUBS_CACHE_DIR = DATA_DIR / "subs_cache"
+
+# Comic library directories: (path, label, is_private)
+COMIC_ROOTS: list[tuple[Path, str, bool]] = [
+    (Path(os.getenv("CINEMA_COMICS_PUBLIC", "/data/comics")), "漫画", False),
+    (Path(os.getenv("CINEMA_COMICS_PRIVATE", "/data/18comic")), "私密漫画", True),
+]
+COMIC_ARCHIVE_EXTS = {".zip", ".cbz"}
 
 DEFAULT_PIN = os.getenv("CINEMA_DEFAULT_PIN", "1234")
 HOST = os.getenv("CINEMA_HOST", "0.0.0.0")

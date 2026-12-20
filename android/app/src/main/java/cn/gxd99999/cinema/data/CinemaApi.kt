@@ -269,6 +269,41 @@ object CinemaApi {
         request(ctx, "/api/scan", method = "POST")
     }
 
+    fun getComics(ctx: Context, query: String = ""): Pair<Boolean, List<ComicItem>> {
+        val path = if (query.isBlank()) "/api/comics" else "/api/comics?q=${URLEncoder.encode(query.trim(), "UTF-8")}"
+        val obj = request(ctx, path)
+        val unlocked = obj.optBoolean("unlocked", false)
+        val arr = obj.optJSONArray("items") ?: JSONArray()
+        val list = mutableListOf<ComicItem>()
+        for (i in 0 until arr.length()) {
+            val o = arr.getJSONObject(i)
+            list.add(
+                ComicItem(
+                    id = o.optInt("id"),
+                    title = o.optString("title"),
+                    sourceType = o.optString("source_type"),
+                    isPrivate = o.optBoolean("is_private", false),
+                    pageCount = o.optInt("page_count", 0),
+                    fileSize = o.optLong("file_size", 0L),
+                    pageIndex = o.optInt("page_index", 0),
+                    percent = o.optDouble("percent", 0.0),
+                    lastReadAt = o.optLong("last_read_at", 0L),
+                    coverUrl = o.optString("cover_url")
+                )
+            )
+        }
+        return unlocked to list
+    }
+
+    fun saveComicProgress(ctx: Context, comicId: Int, pageIndex: Int) {
+        request(
+            ctx,
+            "/api/comics/$comicId/progress",
+            method = "POST",
+            jsonBody = JSONObject().put("page_index", pageIndex)
+        )
+    }
+
     fun fullUrl(ctx: Context, relOrAbs: String): String {
         if (relOrAbs.isBlank()) return ""
         if (relOrAbs.startsWith("http://") || relOrAbs.startsWith("https://")) return relOrAbs

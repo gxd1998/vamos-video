@@ -107,3 +107,16 @@ data class FeedEntry(
     val audioTracks: List<AudioTrackInfo>,
     val subtitles: List<SubtitleTrackInfo>
 )
+
+data class ComicItem(
+    val id: Int,
+    val title: String,
+    val sourceType: String,
+    val isPrivate: Boolean,
+    val pageCount: Int,
+    val fileSize: Long,
+    val pageIndex: Int,
+    val percent: Double,
+    val lastReadAt: Long,
+    val coverUrl: String
+)

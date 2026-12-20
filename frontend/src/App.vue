@@ -20,6 +20,21 @@
           >
             {{ lib.is_private ? '🔒 ' : '' }}{{ lib.label }} ({{ lib.item_count }})
           </button>
+          <button
+            v-if="comics.length > 0 || unlocked"
+            class="nav-tab"
+            :class="{ active: activeLib === 'comics', private: comicsHasPrivateOnly }"
+            @click="selectLib('comics')"
+          >
+            {{ comicsHasPrivateOnly ? '🔒 ' : '' }}漫画 ({{ comics.length }})
+          </button>
+          <button
+            class="nav-tab"
+            :class="{ active: activeLib === 'livetv' }"
+            @click="selectLib('livetv')"
+          >
+            📺 直播
+          </button>
         </nav>
       </div>
 
@@ -84,8 +99,51 @@
         </div>
       </section>
 
+      <!-- Reserved Live TV Slot -->
+      <section v-if="activeLib === 'livetv'" class="empty-state" style="padding:84px 20px">
+        <div style="font-size:40px;margin-bottom:14px">📺</div>
+        <h2 style="font-size:20px;margin-bottom:8px;color:var(--text)">电视直播（预留扩展位）</h2>
+        <p style="font-size:13px;color:var(--muted);max-width:460px;margin:0 auto;line-height:1.8">
+          后续将在此接入标准 IPTV 直播源（M3U / HLS），支持央视 CCTV、河南卫视及各省卫视一键换台与电视遥控器上下切台。
+        </p>
+      </section>
+
+      <!-- Comics Shelf -->
+      <section v-else-if="activeLib === 'comics'">
+        <div class="section-header">
+          <h2>本地漫画</h2>
+          <span class="section-sub">共 {{ comics.length }} 部 · 支持条漫滚动与左右翻页</span>
+        </div>
+        <div v-if="!comics.length" class="empty-state">
+          暂无可见漫画。如漫画位于私密目录，请先点击右上角「🔒 私密」解锁。
+        </div>
+        <div v-else class="media-grid">
+          <div
+            v-for="c in comics"
+            :key="c.id"
+            class="media-card"
+            @click="activeComic = c"
+          >
+            <div class="poster-box">
+              <img v-if="c.cover_url" :src="withPt(c.cover_url)" :alt="c.title" loading="lazy" />
+              <div v-else class="poster-placeholder">{{ c.title }}</div>
+              <span class="pill-tl">{{ c.page_count }} 页</span>
+              <div v-if="c.percent > 0" class="progress-bar">
+                <div class="progress-bar-fill" :style="{ width: c.percent + '%' }"></div>
+              </div>
+            </div>
+            <div class="card-body">
+              <div class="card-title">{{ c.title }}</div>
+              <div class="card-meta">
+                {{ c.last_read_at > 0 ? `读至第 ${c.page_index + 1} / ${c.page_count} 页` : `${c.page_count} 页 · 未读` }}
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
       <!-- Main Library Grid -->
-      <section>
+      <section v-else>
         <div class="section-header">
           <h2>{{ currentSectionTitle }}</h2>
           <span class="section-sub">共 {{ items.length }} 项</span>
@@ -144,6 +202,14 @@
       @progress-saved="loadContinue"
     />
 
+    <!-- Fullscreen Comic Reader -->
+    <ComicReaderModal
+      v-if="activeComic"
+      :comic="activeComic"
+      @close="activeComic = null"
+      @progress-saved="loadComics"
+    />
+
     <!-- PIN / Settings Modals -->
     <SettingsPinModals
       v-if="modalMode"
@@ -165,9 +231,12 @@ import { apiFetch, setPrivateToken, withPt } from './api'
 import { formatRemain, formatResolution, formatTime } from './utils'
 import ItemDetailModal from './components/ItemDetailModal.vue'
 import VideoPlayerModal from './components/VideoPlayerModal.vue'
+import ComicReaderModal from './components/ComicReaderModal.vue'
 import SettingsPinModals from './components/SettingsPinModals.vue'
 
 const libraries = ref([])
+const comics = ref([])
+const activeComic = ref(null)
 const unlocked = ref(false)
 const activeLib = ref('all')
 const searchQuery = ref('')
@@ -187,6 +256,9 @@ let toastTimer = null
 let scanPollTimer = null
 
 const isWideGrid = computed(() => ['fc2', 'jaav'].includes(activeLib.value))
+const comicsHasPrivateOnly = computed(
+  () => comics.value.length > 0 && comics.value.every((c) => c.is_private)
+)
 
 const currentSectionTitle = computed(() => {
   if (searchQuery.value.trim()) return `搜索「${searchQuery.value.trim()}」`
@@ -207,8 +279,19 @@ async function loadLibraries() {
   const res = await apiFetch('/api/libraries')
   unlocked.value = Boolean(res.unlocked)
   libraries.value = res.libraries || []
-  if (!unlocked.value && ['fc2', 'jaav', 'private'].includes(activeLib.value)) {
+  if (!unlocked.value && ['fc2', 'jaav', 'private', 'comics'].includes(activeLib.value)) {
     activeLib.value = 'all'
+  }
+}
+
+async function loadComics() {
+  try {
+    const q = searchQuery.value.trim()
+    const qs = q ? `?q=${encodeURIComponent(q)}` : ''
+    const res = await apiFetch(`/api/comics${qs}`)
+    comics.value = res.items || []
+  } catch {
+    comics.value = []
   }
 }
 
@@ -245,17 +328,21 @@ async function loadItems() {
 
 function debouncedLoadItems() {
   clearTimeout(searchTimer)
-  searchTimer = setTimeout(loadItems, 240)
+  searchTimer = setTimeout(() => {
+    if (activeLib.value === 'comics') loadComics()
+    else if (activeLib.value !== 'livetv') loadItems()
+  }, 240)
 }
 
 async function refreshAll() {
   await loadLibraries()
-  await Promise.all([loadContinue(), loadItems()])
+  await Promise.all([loadContinue(), loadItems(), loadComics()])
 }
 
 function selectLib(key) {
   activeLib.value = key
-  loadItems()
+  if (key === 'comics') loadComics()
+  else if (key !== 'livetv') loadItems()
 }
 
 function toggleSort() {
