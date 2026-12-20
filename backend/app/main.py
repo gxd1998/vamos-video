@@ -16,7 +16,7 @@ from fastapi.responses import FileResponse, PlainTextResponse, Response, Streami
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from .comics import read_comic_page, scan_comics_library, trigger_comic_scan_async
+from .comics import get_comic_scan_status, read_comic_page, scan_comics_library, trigger_comic_scan_async
 from .config import COMIC_ROOTS, COVERS_DIR, LIB_BY_KEY, LIVE_M3U_PATH, MEDIA_ROOT, WEB_DIR
 from .livetv import (
     fetch_remote_m3u,
@@ -208,6 +208,14 @@ def _serialize_item(row: Any, progress_info: Optional[dict[str, Any]] = None, pt
 
 # ---------- Health & Scan ----------
 
+def _combined_scan_status() -> dict[str, Any]:
+    st = dict(get_scan_status())
+    cst = get_comic_scan_status()
+    st["running"] = bool(st.get("running") or cst.get("running"))
+    st["comic_scan"] = cst
+    return st
+
+
 @app.get("/api/health")
 def api_health():
     return {
@@ -217,7 +225,7 @@ def api_health():
         "hw_accel": get_hw_accel_mode(),
         "nvenc": check_nvenc_available(),
         "vaapi": check_vaapi_available(),
-        "scan": get_scan_status(),
+        "scan": _combined_scan_status(),
     }
 
 
@@ -225,12 +233,12 @@ def api_health():
 def api_trigger_scan():
     started = trigger_scan_async(generate_thumbs=True)
     trigger_comic_scan_async()
-    return {"started": started, "status": get_scan_status()}
+    return {"started": started, "status": _combined_scan_status()}
 
 
 @app.get("/api/scan/status")
 def api_scan_status():
-    return get_scan_status()
+    return _combined_scan_status()
 
 
 # ---------- Private PIN & Settings ----------

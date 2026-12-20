@@ -17,6 +17,26 @@ from .db import db_session
 logger = logging.getLogger("vamos.cinema.comics")
 
 _comic_scan_lock = threading.Lock()
+_comic_scan_state: dict[str, Any] = {
+    "running": False,
+    "scanned": 0,
+    "total": 0,
+    "last_finished": 0,
+}
+
+
+def get_comic_scan_status() -> dict[str, Any]:
+    return dict(_comic_scan_state)
+
+
+def _unescape_text(text: str) -> str:
+    s = text or ""
+    for _ in range(3):
+        nxt = html.unescape(s)
+        if nxt == s:
+            break
+        s = nxt
+    return s
 
 
 def _natural_sort_key(text: str) -> list[Any]:
@@ -27,7 +47,7 @@ _RANK_PREFIX_RE = re.compile(r"^(?:#|\[)?(\d{1,5})(?:\])?[\s._\-—、]+(.+)$")
 
 
 def _norm_match_key(name: str) -> str:
-    s = html.unescape(name or "").strip().lower()
+    s = _unescape_text(name).strip().lower()
     for ext in (".zip", ".cbz"):
         if s.endswith(ext):
             s = s[:-len(ext)]
@@ -94,7 +114,7 @@ def _load_root_rank_map(root_dir: Path) -> dict[str, int]:
 
 def _resolve_comic_title_and_rank(entry_name: str, is_file: bool, rank_map: dict[str, int]) -> tuple[str, Optional[int]]:
     raw_stem = Path(entry_name).stem if is_file else entry_name
-    display_title = html.unescape(raw_stem).strip()
+    display_title = _unescape_text(raw_stem).strip()
 
     # 1. Exact match in ranking.json / order.txt (by full filename or stem)
     rank = rank_map.get(_norm_match_key(entry_name)) or rank_map.get(_norm_match_key(raw_stem))
@@ -191,6 +211,9 @@ def read_comic_page(source_type: str, abs_path: str, page_entry: str, max_width:
 def scan_comics_library() -> dict[str, Any]:
     if not _comic_scan_lock.acquire(blocking=False):
         return {"skipped": True}
+    _comic_scan_state["running"] = True
+    _comic_scan_state["scanned"] = 0
+    _comic_scan_state["total"] = 0
     try:
         now = int(time.time())
         discovered_keys: set[str] = set()
@@ -202,120 +225,136 @@ def scan_comics_library() -> dict[str, Any]:
                 for r in conn.execute("SELECT id, comic_key, file_size, mtime, cover_path FROM comics").fetchall()
             }
 
-            for root_dir, _label, is_private in COMIC_ROOTS:
-                if not root_dir.exists() or not root_dir.is_dir():
+        work_items: list[tuple[Path, bool, dict[str, int]]] = []
+        for root_dir, _label, is_private in COMIC_ROOTS:
+            if not root_dir.exists() or not root_dir.is_dir():
+                continue
+            rank_map = _load_root_rank_map(root_dir)
+            for entry in sorted(root_dir.iterdir(), key=lambda x: _natural_sort_key(x.name)):
+                if entry.name.startswith("."):
                     continue
-                rank_map = _load_root_rank_map(root_dir)
+                if (entry.is_file() and entry.suffix.lower() in COMIC_ARCHIVE_EXTS) or entry.is_dir():
+                    work_items.append((entry, is_private, rank_map))
 
-                for entry in sorted(root_dir.iterdir(), key=lambda x: _natural_sort_key(x.name)):
-                    if entry.name.startswith("."):
-                        continue
+        _comic_scan_state["total"] = len(work_items)
 
-                    source_type = ""
-                    pages: list[str] = []
-                    f_size = 0
-                    f_mtime = 0
-                    title, rank_order = _resolve_comic_title_and_rank(entry.name, entry.is_file(), rank_map)
+        for entry, is_private, rank_map in work_items:
+            source_type = ""
+            pages: list[str] = []
+            f_size = 0
+            f_mtime = 0
+            title, rank_order = _resolve_comic_title_and_rank(entry.name, entry.is_file(), rank_map)
 
-                    if entry.is_file() and entry.suffix.lower() in COMIC_ARCHIVE_EXTS:
-                        source_type = "zip"
-                        st = entry.stat()
-                        f_size = st.st_size
-                        f_mtime = int(st.st_mtime)
-                    elif entry.is_dir():
-                        img_files = [
-                            p for p in entry.rglob("*")
-                            if p.is_file() and _is_valid_image_entry(p.relative_to(entry).as_posix())
-                        ]
-                        if not img_files:
-                            continue
-                        source_type = "dir"
+            if entry.is_file() and entry.suffix.lower() in COMIC_ARCHIVE_EXTS:
+                source_type = "zip"
+                try:
+                    st = entry.stat()
+                except OSError:
+                    continue
+                f_size = st.st_size
+                f_mtime = int(st.st_mtime)
+            elif entry.is_dir():
+                img_files = [
+                    p for p in entry.rglob("*")
+                    if p.is_file() and _is_valid_image_entry(p.relative_to(entry).as_posix())
+                ]
+                if not img_files:
+                    continue
+                source_type = "dir"
+                pages = sorted(
+                    [p.relative_to(entry).as_posix() for p in img_files],
+                    key=_natural_sort_key,
+                )
+                f_size = sum(p.stat().st_size for p in img_files)
+                f_mtime = max(int(p.stat().st_mtime) for p in img_files)
+            else:
+                continue
+
+            comic_key = f"{'priv' if is_private else 'pub'}:{entry.resolve()}"
+            discovered_keys.add(comic_key)
+
+            prev = existing.get(comic_key)
+            if (
+                prev
+                and prev["file_size"] == f_size
+                and prev["mtime"] == f_mtime
+                and prev["cover_path"]
+                and Path(prev["cover_path"]).exists()
+            ):
+                # Always refresh title & rank_order even when ZIP bytes didn't change
+                with db_session() as conn:
+                    conn.execute(
+                        "UPDATE comics SET title=?, rank_order=? WHERE id=?",
+                        (title, rank_order, prev["id"]),
+                    )
+                scanned += 1
+                _comic_scan_state["scanned"] = scanned
+                continue
+
+            cover_path = ""
+            try:
+                if source_type == "zip":
+                    with zipfile.ZipFile(entry, "r") as zf:
                         pages = sorted(
-                            [p.relative_to(entry).as_posix() for p in img_files],
+                            [
+                                info.filename
+                                for info in zf.infolist()
+                                if not info.is_dir() and _is_valid_image_entry(info.filename)
+                            ],
                             key=_natural_sort_key,
                         )
-                        f_size = sum(p.stat().st_size for p in img_files)
-                        f_mtime = max(int(p.stat().st_mtime) for p in img_files)
-                    else:
-                        continue
+                        if not pages:
+                            continue
+                        first_bytes = zf.read(pages[0])
+                else:
+                    first_bytes = (entry / pages[0]).read_bytes()
 
-                    comic_key = f"{'priv' if is_private else 'pub'}:{entry.resolve()}"
-                    discovered_keys.add(comic_key)
+                ckey = hashlib.md5(f"{comic_key}:{f_size}:{f_mtime}".encode("utf-8")).hexdigest()
+                cover_path = _make_cover_webp(first_bytes, ckey)
+            except Exception as exc:
+                logger.warning("Failed to scan comic %s: %s", entry, exc)
+                continue
 
-                    prev = existing.get(comic_key)
-                    if (
-                        prev
-                        and prev["file_size"] == f_size
-                        and prev["mtime"] == f_mtime
-                        and prev["cover_path"]
-                        and Path(prev["cover_path"]).exists()
-                    ):
-                        # Always refresh title & rank_order even when ZIP bytes didn't change
-                        conn.execute(
-                            "UPDATE comics SET title=?, rank_order=? WHERE id=?",
-                            (title, rank_order, prev["id"]),
-                        )
-                        scanned += 1
-                        continue
+            # Commit per comic so items appear immediately and never hold DB lock during ZIP/Pillow I/O
+            with db_session() as conn:
+                if prev:
+                    conn.execute(
+                        """
+                        UPDATE comics
+                        SET title=?, source_type=?, abs_path=?, is_private=?, rank_order=?, page_count=?,
+                            file_size=?, mtime=?, cover_path=?, pages_json=?, updated_at=?
+                        WHERE id=?
+                        """,
+                        (
+                            title, source_type, str(entry.resolve()), int(is_private), rank_order, len(pages),
+                            f_size, f_mtime, cover_path, json.dumps(pages, ensure_ascii=False), now, prev["id"],
+                        ),
+                    )
+                else:
+                    conn.execute(
+                        """
+                        INSERT INTO comics(
+                            comic_key, title, source_type, abs_path, is_private, rank_order, page_count,
+                            file_size, mtime, cover_path, pages_json, added_at, updated_at
+                        ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            comic_key, title, source_type, str(entry.resolve()), int(is_private), rank_order, len(pages),
+                            f_size, f_mtime, cover_path, json.dumps(pages, ensure_ascii=False), f_mtime, now,
+                        ),
+                    )
+            scanned += 1
+            _comic_scan_state["scanned"] = scanned
 
-                    cover_path = ""
-                    try:
-                        if source_type == "zip":
-                            with zipfile.ZipFile(entry, "r") as zf:
-                                pages = sorted(
-                                    [
-                                        info.filename
-                                        for info in zf.infolist()
-                                        if not info.is_dir() and _is_valid_image_entry(info.filename)
-                                    ],
-                                    key=_natural_sort_key,
-                                )
-                                if not pages:
-                                    continue
-                                first_bytes = zf.read(pages[0])
-                        else:
-                            first_bytes = (entry / pages[0]).read_bytes()
-
-                        ckey = hashlib.md5(f"{comic_key}:{f_size}:{f_mtime}".encode("utf-8")).hexdigest()
-                        cover_path = _make_cover_webp(first_bytes, ckey)
-                    except Exception as exc:
-                        logger.warning("Failed to scan comic %s: %s", entry, exc)
-                        continue
-
-                    if prev:
-                        conn.execute(
-                            """
-                            UPDATE comics
-                            SET title=?, source_type=?, abs_path=?, is_private=?, rank_order=?, page_count=?,
-                                file_size=?, mtime=?, cover_path=?, pages_json=?, updated_at=?
-                            WHERE id=?
-                            """,
-                            (
-                                title, source_type, str(entry.resolve()), int(is_private), rank_order, len(pages),
-                                f_size, f_mtime, cover_path, json.dumps(pages, ensure_ascii=False), now, prev["id"],
-                            ),
-                        )
-                    else:
-                        conn.execute(
-                            """
-                            INSERT INTO comics(
-                                comic_key, title, source_type, abs_path, is_private, rank_order, page_count,
-                                file_size, mtime, cover_path, pages_json, added_at, updated_at
-                            ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                            """,
-                            (
-                                comic_key, title, source_type, str(entry.resolve()), int(is_private), rank_order, len(pages),
-                                f_size, f_mtime, cover_path, json.dumps(pages, ensure_ascii=False), f_mtime, now,
-                            ),
-                        )
-                    scanned += 1
-
+        with db_session() as conn:
             for row in conn.execute("SELECT id, comic_key FROM comics").fetchall():
                 if row["comic_key"] not in discovered_keys:
                     conn.execute("DELETE FROM comics WHERE id = ?", (row["id"],))
 
         return {"skipped": False, "scanned_comics": scanned}
     finally:
+        _comic_scan_state["running"] = False
+        _comic_scan_state["last_finished"] = int(time.time())
         _comic_scan_lock.release()
 
 
