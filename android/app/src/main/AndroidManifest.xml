@@ -49,6 +49,11 @@
             android:configChanges="orientation|screenSize|keyboardHidden" />
 
         <activity
+            android:name=".ComicChaptersActivity"
+            android:exported="false"
+            android:configChanges="orientation|screenSize|keyboardHidden" />
+
+        <activity
             android:name=".ComicReaderActivity"
             android:exported="false"
             android:configChanges="orientation|screenSize|keyboardHidden" />

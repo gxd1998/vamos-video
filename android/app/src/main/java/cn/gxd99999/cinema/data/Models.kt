@@ -131,17 +131,43 @@ data class ComicPageResp(
     val items: List<ComicItem>
 )
 
+data class ComicChapterItem(
+    val id: Int,
+    val chapterIndex: Int,
+    val title: String,
+    val sourceType: String,
+    val pageCount: Int,
+    val fileSize: Long,
+    val pageIndex: Int,
+    val percent: Double,
+    val lastReadAt: Long,
+    val coverUrl: String
+)
+
+data class ComicChaptersResp(
+    val id: Int,
+    val title: String,
+    val chapterCount: Int,
+    val pageCount: Int,
+    val coverUrl: String,
+    val resumeChapterId: Int,
+    val chapters: List<ComicChapterItem>
+)
+
 data class ComicItem(
     val id: Int,
     val title: String,
     val rankOrder: Int?,
     val sourceType: String,
     val isPrivate: Boolean,
+    val isCollection: Boolean,
+    val chapterCount: Int,
     val pageCount: Int,
     val fileSize: Long,
     val pageIndex: Int,
     val percent: Double,
     val lastReadAt: Long,
+    val lastChapterIndex: Int,
     val coverUrl: String
 )
 

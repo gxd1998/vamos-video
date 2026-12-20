@@ -1197,7 +1197,7 @@ def api_list_comics(
             rows = conn.execute(
                 f"""
                 SELECT c.id, c.title, c.source_type, c.is_private, r.rank_order AS rank_order,
-                       c.bucket_type, c.bucket_key, c.page_count, c.file_size,
+                       c.bucket_type, c.bucket_key, c.chapter_count, c.page_count, c.file_size,
                        c.cover_path, c.added_at, c.updated_at,
                        COALESCE(p.page_index, 0) AS page_index,
                        COALESCE(p.updated_at, 0) AS last_read_at
@@ -1245,7 +1245,7 @@ def api_list_comics(
             rows = conn.execute(
                 f"""
                 SELECT c.id, c.title, c.source_type, c.is_private, c.rank_order,
-                       c.bucket_type, c.bucket_key, c.page_count, c.file_size,
+                       c.bucket_type, c.bucket_key, c.chapter_count, c.page_count, c.file_size,
                        c.cover_path, c.added_at, c.updated_at,
                        COALESCE(p.page_index, 0) AS page_index,
                        COALESCE(p.updated_at, 0) AS last_read_at
@@ -1257,18 +1257,56 @@ def api_list_comics(
                 q_params,
             ).fetchall()
 
+        # Fetch latest chapter progress for any collection rows on this page
+        coll_ids = [int(r["id"]) for r in rows if r["source_type"] == "collection" or int(r["chapter_count"] or 1) > 1]
+        coll_last_map: dict[int, dict[str, Any]] = {}
+        if coll_ids:
+            placeholders = ",".join("?" for _ in coll_ids)
+            cprows = conn.execute(
+                f"""
+                SELECT cp.comic_id, cp.chapter_id, cp.page_index, cp.updated_at,
+                       ch.chapter_index, ch.title AS chapter_title, ch.page_count AS chapter_pages
+                FROM comic_chapter_progress cp
+                JOIN comic_chapters ch ON ch.id = cp.chapter_id
+                WHERE cp.comic_id IN ({placeholders})
+                ORDER BY cp.updated_at DESC
+                """,
+                coll_ids,
+            ).fetchall()
+            for cr in cprows:
+                cid = int(cr["comic_id"])
+                if cid not in coll_last_map:
+                    coll_last_map[cid] = dict(cr)
+
     q_pt = f"&pt={token}" if (unlocked and token) else ""
     items = []
     for r in rows:
         pc = int(r["page_count"] or 0)
         pi = int(r["page_index"] or 0)
-        pct = round(min(100.0, ((pi + 1) / pc) * 100.0), 1) if pc > 0 and r["last_read_at"] > 0 else 0.0
+        cc = int(r["chapter_count"] or 1)
+        is_coll = r["source_type"] == "collection" or cc > 1
+        last_read_at = int(r["last_read_at"] or 0)
+        last_ch = coll_last_map.get(int(r["id"]))
+        if is_coll and last_ch:
+            ch_pc = int(last_ch["chapter_pages"] or 0)
+            ch_pi = int(last_ch["page_index"] or 0)
+            pct = round(min(100.0, ((ch_pi + 1) / ch_pc) * 100.0), 1) if ch_pc > 0 else 0.0
+            last_read_at = max(last_read_at, int(last_ch["updated_at"] or 0))
+            last_ch_idx = int(last_ch["chapter_index"])
+            last_ch_title = str(last_ch["chapter_title"] or "")
+            pi = ch_pi
+        else:
+            pct = round(min(100.0, ((pi + 1) / pc) * 100.0), 1) if pc > 0 and last_read_at > 0 else 0.0
+            last_ch_idx = -1
+            last_ch_title = ""
         items.append(
             {
                 "id": r["id"],
                 "title": r["title"],
                 "source_type": r["source_type"],
                 "is_private": bool(r["is_private"]),
+                "is_collection": is_coll,
+                "chapter_count": cc,
                 "bucket_type": r["bucket_type"],
                 "bucket_key": r["bucket_key"],
                 "rank_order": r["rank_order"],
@@ -1276,7 +1314,9 @@ def api_list_comics(
                 "file_size": r["file_size"],
                 "page_index": pi,
                 "percent": pct,
-                "last_read_at": r["last_read_at"],
+                "last_read_at": last_read_at,
+                "last_chapter_index": last_ch_idx,
+                "last_chapter_title": last_ch_title,
                 "cover_url": f"/api/comics/{r['id']}/cover?v={r['updated_at']}{q_pt}" if r["cover_path"] else "",
             }
         )
@@ -1346,6 +1386,162 @@ def api_comic_detail(
         "last_read_at": int(prog["updated_at"]) if prog else 0,
         "cover_url": f"/api/comics/{row['id']}/cover?v={row['updated_at']}{q_pt}" if row["cover_path"] else "",
     }
+
+
+def _load_comic_chapter_for_access(comic_id: int, chapter_id: int, unlocked: bool) -> Any:
+    _load_comic_for_access(comic_id, unlocked)
+    with db_session() as conn:
+        ch = conn.execute(
+            "SELECT * FROM comic_chapters WHERE id = ? AND comic_id = ?",
+            (chapter_id, comic_id),
+        ).fetchone()
+    if not ch:
+        raise HTTPException(status_code=404, detail="章节不存在")
+    return ch
+
+
+@app.get("/api/comics/{comic_id}/chapters")
+def api_comic_chapters(
+    comic_id: int,
+    x_private_token: Optional[str] = Header(default=None),
+    pt: Optional[str] = Query(default=None),
+):
+    token = x_private_token or pt
+    unlocked = _unlocked(x_private_token, pt)
+    comic = _load_comic_for_access(comic_id, unlocked)
+    with db_session() as conn:
+        rows = conn.execute(
+            """
+            SELECT ch.id, ch.chapter_index, ch.title, ch.source_type, ch.page_count,
+                   ch.file_size, ch.cover_path, ch.updated_at,
+                   COALESCE(p.page_index, 0) AS page_index,
+                   COALESCE(p.updated_at, 0) AS last_read_at
+            FROM comic_chapters ch
+            LEFT JOIN comic_chapter_progress p ON p.chapter_id = ch.id
+            WHERE ch.comic_id = ?
+            ORDER BY ch.chapter_index ASC, ch.id ASC
+            """,
+            (comic_id,),
+        ).fetchall()
+
+    q_pt = f"&pt={token}" if (unlocked and token) else ""
+    chapters = []
+    resume_chapter_id = 0
+    best_read_at = 0
+    for r in rows:
+        pc = int(r["page_count"] or 0)
+        pi = int(r["page_index"] or 0)
+        lra = int(r["last_read_at"] or 0)
+        pct = round(min(100.0, ((pi + 1) / pc) * 100.0), 1) if pc > 0 and lra > 0 else 0.0
+        if lra > best_read_at:
+            best_read_at = lra
+            resume_chapter_id = int(r["id"])
+        chapters.append(
+            {
+                "id": int(r["id"]),
+                "chapter_index": int(r["chapter_index"]),
+                "title": r["title"],
+                "source_type": r["source_type"],
+                "page_count": pc,
+                "file_size": r["file_size"],
+                "page_index": pi,
+                "percent": pct,
+                "last_read_at": lra,
+                "cover_url": f"/api/comics/{comic_id}/chapters/{r['id']}/cover?v={r['updated_at']}{q_pt}" if r["cover_path"] else "",
+            }
+        )
+    if not resume_chapter_id and chapters:
+        resume_chapter_id = chapters[0]["id"]
+
+    return {
+        "id": int(comic["id"]),
+        "title": comic["title"],
+        "chapter_count": len(chapters),
+        "page_count": int(comic["page_count"] or 0),
+        "cover_url": f"/api/comics/{comic['id']}/cover?v={comic['updated_at']}{q_pt}" if comic["cover_path"] else "",
+        "resume_chapter_id": resume_chapter_id,
+        "chapters": chapters,
+    }
+
+
+@app.get("/api/comics/{comic_id}/chapters/{chapter_id}/cover")
+def api_comic_chapter_cover(
+    comic_id: int,
+    chapter_id: int,
+    x_private_token: Optional[str] = Header(default=None),
+    pt: Optional[str] = Query(default=None),
+):
+    unlocked = _unlocked(x_private_token, pt)
+    ch = _load_comic_chapter_for_access(comic_id, chapter_id, unlocked)
+    if not ch["cover_path"] or not Path(ch["cover_path"]).exists():
+        raise HTTPException(status_code=404)
+    return FileResponse(ch["cover_path"], headers={"Cache-Control": "public, max-age=86400"})
+
+
+@app.get("/api/comics/{comic_id}/chapters/{chapter_id}/page/{page_idx}")
+async def api_comic_chapter_page(
+    comic_id: int,
+    chapter_id: int,
+    page_idx: int,
+    w: int = Query(default=0, ge=0, le=2400),
+    x_private_token: Optional[str] = Header(default=None),
+    pt: Optional[str] = Query(default=None),
+):
+    unlocked = _unlocked(x_private_token, pt)
+    ch = _load_comic_chapter_for_access(comic_id, chapter_id, unlocked)
+    pages = json.loads(ch["pages_json"] or "[]")
+    if page_idx < 0 or page_idx >= len(pages):
+        raise HTTPException(status_code=404, detail="页码超出范围")
+    try:
+        data, media_type = await asyncio.to_thread(
+            read_comic_page, ch["source_type"], ch["abs_path"], pages[page_idx], w
+        )
+    except Exception as exc:
+        logger.warning("Failed reading comic %s chapter %s page %s: %s", comic_id, chapter_id, page_idx, exc)
+        raise HTTPException(status_code=404, detail="读取章节图片失败")
+    return Response(
+        content=data,
+        media_type=media_type,
+        headers={"Cache-Control": "public, max-age=604800"},
+    )
+
+
+@app.post("/api/comics/{comic_id}/chapters/{chapter_id}/progress")
+def api_save_comic_chapter_progress(
+    comic_id: int,
+    chapter_id: int,
+    body: ComicProgressBody,
+    x_private_token: Optional[str] = Header(default=None),
+    pt: Optional[str] = Query(default=None),
+):
+    unlocked = _unlocked(x_private_token, pt)
+    ch = _load_comic_chapter_for_access(comic_id, chapter_id, unlocked)
+    pc = int(ch["page_count"] or 0)
+    idx = max(0, min(body.page_index, max(0, pc - 1)))
+    now = int(time.time())
+    with db_session() as conn:
+        conn.execute(
+            """
+            INSERT INTO comic_chapter_progress(chapter_id, comic_id, page_index, updated_at)
+            VALUES(?, ?, ?, ?)
+            ON CONFLICT(chapter_id) DO UPDATE SET
+                page_index = excluded.page_index,
+                updated_at = excluded.updated_at
+            """,
+            (chapter_id, comic_id, idx, now),
+        )
+        # Also bump parent comic_progress.updated_at so 'recent' sort stays accurate
+        conn.execute(
+            """
+            INSERT INTO comic_progress(comic_id, page_index, updated_at)
+            VALUES(?, ?, ?)
+            ON CONFLICT(comic_id) DO UPDATE SET
+                page_index = excluded.page_index,
+                updated_at = excluded.updated_at
+            """,
+            (comic_id, idx, now),
+        )
+    return {"ok": True, "chapter_id": chapter_id, "page_index": idx}
 
 
 @app.get("/api/comics/{comic_id}/cover")

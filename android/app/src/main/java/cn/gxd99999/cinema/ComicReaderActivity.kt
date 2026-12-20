@@ -31,6 +31,12 @@ class ComicReaderActivity : AppCompatActivity() {
 
     private var comicId: Int = 0
     private var comicTitle: String = ""
+    private var chapterId: Int = 0
+    private var chapterPos: Int = -1
+    private var chapterIds: IntArray = IntArray(0)
+    private var chapterTitles: Array<String> = emptyArray()
+    private var chapterPages: IntArray = IntArray(0)
+    private var chapterProgress: IntArray = IntArray(0)
     private var pageCount: Int = 0
     private var currentPage: Int = 0
 
@@ -43,6 +49,10 @@ class ComicReaderActivity : AppCompatActivity() {
     private lateinit var vpPaged: ViewPager2
     private lateinit var hudTop: View
     private lateinit var hudBottom: View
+    private lateinit var llChapterNav: View
+    private lateinit var btnPrevCh: TextView
+    private lateinit var btnNextCh: TextView
+    private lateinit var tvReaderTitle: TextView
     private lateinit var tvCornerPage: TextView
     private lateinit var tvPageNum: TextView
     private lateinit var sbPage: SeekBar
@@ -53,9 +63,22 @@ class ComicReaderActivity : AppCompatActivity() {
     private lateinit var pagedAdapter: PagedPageAdapter
 
     private val saveRunnable = Runnable {
-        val id = comicId
+        persistCurrentProgress()
+    }
+
+    private fun persistCurrentProgress() {
+        val cid = comicId
+        val chId = chapterId
         val p = currentPage
-        io.execute { runCatching { CinemaApi.saveComicProgress(this, id, p) } }
+        if (chapterPos in chapterProgress.indices) {
+            chapterProgress[chapterPos] = p
+        }
+        io.execute {
+            runCatching {
+                if (chId > 0) CinemaApi.saveComicChapterProgress(this, cid, chId, p)
+                else CinemaApi.saveComicProgress(this, cid, p)
+            }
+        }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -69,6 +92,12 @@ class ComicReaderActivity : AppCompatActivity() {
 
         comicId = intent.getIntExtra("comic_id", 0)
         comicTitle = intent.getStringExtra("comic_title") ?: "漫画阅读"
+        chapterId = intent.getIntExtra("chapter_id", 0)
+        chapterPos = intent.getIntExtra("chapter_pos", -1)
+        chapterIds = intent.getIntArrayExtra("chapter_ids") ?: IntArray(0)
+        chapterTitles = intent.getStringArrayExtra("chapter_titles") ?: emptyArray()
+        chapterPages = intent.getIntArrayExtra("chapter_pages") ?: IntArray(0)
+        chapterProgress = intent.getIntArrayExtra("chapter_progress") ?: IntArray(0)
         pageCount = intent.getIntExtra("page_count", 0)
         currentPage = intent.getIntExtra("page_index", 0).coerceIn(0, (pageCount - 1).coerceAtLeast(0))
         if (comicId <= 0 || pageCount <= 0) {
@@ -84,6 +113,10 @@ class ComicReaderActivity : AppCompatActivity() {
         vpPaged = findViewById(R.id.vp_comic_paged)
         hudTop = findViewById(R.id.comic_hud_top)
         hudBottom = findViewById(R.id.comic_hud_bottom)
+        llChapterNav = findViewById(R.id.ll_reader_chapter_nav)
+        btnPrevCh = findViewById(R.id.btn_reader_prev_ch)
+        btnNextCh = findViewById(R.id.btn_reader_next_ch)
+        tvReaderTitle = findViewById(R.id.tv_reader_title)
         tvCornerPage = findViewById(R.id.tv_comic_corner_page)
         tvPageNum = findViewById(R.id.tv_comic_page_num)
         sbPage = findViewById(R.id.sb_comic_page)
@@ -113,10 +146,12 @@ class ComicReaderActivity : AppCompatActivity() {
             insets
         }
 
-        findViewById<TextView>(R.id.tv_reader_title).text = comicTitle
         findViewById<View>(R.id.btn_reader_back).setOnClickListener { finish() }
         findViewById<View>(R.id.btn_comic_prev).setOnClickListener { jumpToPage(currentPage - 1) }
         findViewById<View>(R.id.btn_comic_next).setOnClickListener { jumpToPage(currentPage + 1) }
+        btnPrevCh.setOnClickListener { switchChapter(chapterPos - 1) }
+        btnNextCh.setOnClickListener { switchChapter(chapterPos + 1) }
+        updateChapterNavUi()
 
         btnMode.setOnClickListener {
             readMode = if (readMode == "scroll") "paged" else "scroll"
@@ -156,12 +191,45 @@ class ComicReaderActivity : AppCompatActivity() {
         updatePageIndicator()
     }
 
+    private fun updateChapterNavUi() {
+        if (chapterId > 0 && chapterPos in chapterTitles.indices) {
+            tvReaderTitle.text = "第 ${chapterPos + 1} 话 · ${chapterTitles[chapterPos]}"
+            llChapterNav.visibility = View.VISIBLE
+            val hasPrev = chapterPos > 0
+            val hasNext = chapterPos + 1 < chapterIds.size
+            btnPrevCh.isEnabled = hasPrev
+            btnPrevCh.alpha = if (hasPrev) 1.0f else 0.38f
+            btnNextCh.isEnabled = hasNext
+            btnNextCh.alpha = if (hasNext) 1.0f else 0.38f
+        } else {
+            tvReaderTitle.text = comicTitle
+            llChapterNav.visibility = View.GONE
+        }
+    }
+
+    private fun switchChapter(newPos: Int) {
+        if (newPos !in chapterIds.indices || newPos == chapterPos) return
+        main.removeCallbacks(saveRunnable)
+        persistCurrentProgress()
+        chapterPos = newPos
+        chapterId = chapterIds[newPos]
+        pageCount = chapterPages.getOrElse(newPos) { 1 }.coerceAtLeast(1)
+        currentPage = chapterProgress.getOrElse(newPos) { 0 }.coerceIn(0, pageCount - 1)
+        sbPage.max = (pageCount - 1).coerceAtLeast(0)
+        updateChapterNavUi()
+        scrollAdapter.notifyDataSetChanged()
+        pagedAdapter.notifyDataSetChanged()
+        applyModeUi()
+        updatePageIndicator()
+    }
+
     private fun pageRelUrl(index: Int): String {
-        return if (compressWidth > 0) {
-            "/api/comics/$comicId/page/$index?w=$compressWidth"
+        val basePath = if (chapterId > 0) {
+            "/api/comics/$comicId/chapters/$chapterId/page/$index"
         } else {
             "/api/comics/$comicId/page/$index"
         }
+        return if (compressWidth > 0) "$basePath?w=$compressWidth" else basePath
     }
 
     private fun setupScrollReader() {
@@ -253,9 +321,7 @@ class ComicReaderActivity : AppCompatActivity() {
     override fun onPause() {
         super.onPause()
         main.removeCallbacks(saveRunnable)
-        val id = comicId
-        val p = currentPage
-        io.execute { runCatching { CinemaApi.saveComicProgress(this, id, p) } }
+        persistCurrentProgress()
     }
 
     inner class ImgVH(val iv: ImageView) : RecyclerView.ViewHolder(iv)

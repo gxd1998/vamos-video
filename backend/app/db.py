@@ -109,12 +109,29 @@ def init_db() -> None:
                 bucket_type TEXT NOT NULL DEFAULT '',
                 bucket_key TEXT NOT NULL DEFAULT '',
                 rank_order INTEGER DEFAULT NULL,
+                chapter_count INTEGER NOT NULL DEFAULT 1,
                 page_count INTEGER NOT NULL DEFAULT 0,
                 file_size INTEGER NOT NULL DEFAULT 0,
                 mtime INTEGER NOT NULL DEFAULT 0,
                 cover_path TEXT NOT NULL DEFAULT '',
                 pages_json TEXT NOT NULL DEFAULT '[]',
                 added_at INTEGER NOT NULL DEFAULT 0,
+                updated_at INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS comic_chapters (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                comic_id INTEGER NOT NULL REFERENCES comics(id) ON DELETE CASCADE,
+                chapter_key TEXT UNIQUE NOT NULL,
+                chapter_index INTEGER NOT NULL DEFAULT 0,
+                title TEXT NOT NULL,
+                source_type TEXT NOT NULL,
+                abs_path TEXT NOT NULL,
+                page_count INTEGER NOT NULL DEFAULT 0,
+                file_size INTEGER NOT NULL DEFAULT 0,
+                mtime INTEGER NOT NULL DEFAULT 0,
+                cover_path TEXT NOT NULL DEFAULT '',
+                pages_json TEXT NOT NULL DEFAULT '[]',
                 updated_at INTEGER NOT NULL DEFAULT 0
             );
 
@@ -132,11 +149,20 @@ def init_db() -> None:
                 updated_at INTEGER NOT NULL DEFAULT 0
             );
 
+            CREATE TABLE IF NOT EXISTS comic_chapter_progress (
+                chapter_id INTEGER PRIMARY KEY REFERENCES comic_chapters(id) ON DELETE CASCADE,
+                comic_id INTEGER NOT NULL REFERENCES comics(id) ON DELETE CASCADE,
+                page_index INTEGER NOT NULL DEFAULT 0,
+                updated_at INTEGER NOT NULL DEFAULT 0
+            );
+
             CREATE INDEX IF NOT EXISTS idx_items_lib ON media_items(library_key, is_private);
             CREATE INDEX IF NOT EXISTS idx_files_item ON media_files(item_id, season_num, episode_num);
             CREATE INDEX IF NOT EXISTS idx_progress_updated ON play_progress(updated_at DESC);
             CREATE INDEX IF NOT EXISTS idx_comics_private ON comics(is_private, added_at DESC);
             CREATE INDEX IF NOT EXISTS idx_comic_rankings_bucket ON comic_rankings(bucket_type, bucket_key, rank_order);
+            CREATE INDEX IF NOT EXISTS idx_comic_chapters_comic ON comic_chapters(comic_id, chapter_index);
+            CREATE INDEX IF NOT EXISTS idx_comic_chapter_prog_comic ON comic_chapter_progress(comic_id, updated_at DESC);
             """
         )
         # Safe online migration for existing comics table
@@ -147,6 +173,8 @@ def init_db() -> None:
             conn.execute("ALTER TABLE comics ADD COLUMN bucket_type TEXT NOT NULL DEFAULT ''")
         if cols and "bucket_key" not in cols:
             conn.execute("ALTER TABLE comics ADD COLUMN bucket_key TEXT NOT NULL DEFAULT ''")
+        if cols and "chapter_count" not in cols:
+            conn.execute("ALTER TABLE comics ADD COLUMN chapter_count INTEGER NOT NULL DEFAULT 1")
 
 
 def get_setting(conn: sqlite3.Connection, key: str, default: str = "") -> str:

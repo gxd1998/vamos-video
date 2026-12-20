@@ -196,7 +196,7 @@
             v-for="c in comics"
             :key="c.id"
             class="media-card"
-            @click="activeComic = c"
+            @click="openComicCard(c)"
           >
             <div class="poster-box">
               <img v-if="c.cover_url" :src="withPt(c.cover_url)" :alt="c.title" loading="lazy" />
@@ -208,7 +208,9 @@
               >
                 #{{ c.rank_order }}
               </span>
-              <span :class="c.rank_order != null ? 'pill-tr' : 'pill-tl'">{{ c.page_count }} 页</span>
+              <span :class="c.rank_order != null ? 'pill-tr' : 'pill-tl'">
+                {{ c.is_collection ? `共 ${c.chapter_count} 话` : `${c.page_count} 页` }}
+              </span>
               <div v-if="c.percent > 0" class="progress-bar">
                 <div class="progress-bar-fill" :style="{ width: c.percent + '%' }"></div>
               </div>
@@ -216,7 +218,16 @@
             <div class="card-body">
               <div class="card-title">{{ c.title }}</div>
               <div class="card-meta">
-                {{ c.last_read_at > 0 ? `读至第 ${c.page_index + 1} / ${c.page_count} 页` : `${c.page_count} 页 · 未读` }}
+                <template v-if="c.is_collection">
+                  {{
+                    c.last_read_at > 0 && c.last_chapter_index >= 0
+                      ? `读至第 ${c.last_chapter_index + 1} 话 · 第 ${c.page_index + 1} 页`
+                      : `共 ${c.chapter_count} 话 · ${c.page_count} 页`
+                  }}
+                </template>
+                <template v-else>
+                  {{ c.last_read_at > 0 ? `读至第 ${c.page_index + 1} / ${c.page_count} 页` : `${c.page_count} 页 · 未读` }}
+                </template>
               </div>
             </div>
           </div>
@@ -311,12 +322,23 @@
       @progress-saved="loadContinue"
     />
 
+    <!-- Comic Collection Chapters Modal -->
+    <ComicChaptersModal
+      v-if="chapterComic"
+      ref="chaptersModalRef"
+      :comic="chapterComic"
+      @close="chapterComic = null"
+      @select-chapter="onSelectComicChapter"
+    />
+
     <!-- Fullscreen Comic Reader -->
     <ComicReaderModal
       v-if="activeComic"
-      :comic="activeComic"
-      @close="activeComic = null"
-      @progress-saved="loadComics"
+      :comic="activeComic.comic"
+      :chapter="activeComic.chapter"
+      :chapters="activeComic.chapters"
+      @close="onComicReaderClose"
+      @progress-saved="onComicProgressSaved"
     />
 
     <!-- Comic Order Editor Modal -->
@@ -367,6 +389,7 @@ import { formatRemain, formatResolution, formatTime } from './utils'
 import ItemDetailModal from './components/ItemDetailModal.vue'
 import VideoPlayerModal from './components/VideoPlayerModal.vue'
 import ComicReaderModal from './components/ComicReaderModal.vue'
+import ComicChaptersModal from './components/ComicChaptersModal.vue'
 import LiveTvView from './components/LiveTvView.vue'
 import SettingsPinModals from './components/SettingsPinModals.vue'
 
@@ -379,6 +402,8 @@ const comicPage = ref(1)
 const comicPageSize = 20
 const comicTotal = ref(0)
 const comicTotalPages = ref(1)
+const chapterComic = ref(null)
+const chaptersModalRef = ref(null)
 const activeComic = ref(null)
 const comicSort = ref('rank')
 const comicOrderOpen = ref(false)
@@ -530,6 +555,29 @@ function goComicPage(nextPage) {
   loadComics().then(() => {
     window.scrollTo({ top: 0, behavior: 'smooth' })
   })
+}
+
+function openComicCard(c) {
+  if (c.is_collection) {
+    chapterComic.value = c
+  } else {
+    activeComic.value = { comic: c, chapter: null, chapters: [] }
+  }
+}
+
+function onSelectComicChapter(payload) {
+  activeComic.value = payload
+}
+
+function onComicProgressSaved() {
+  loadComics()
+  chaptersModalRef.value?.reload?.()
+}
+
+function onComicReaderClose() {
+  activeComic.value = null
+  loadComics()
+  chaptersModalRef.value?.reload?.()
 }
 
 function selectComicBucketType(nextType) {

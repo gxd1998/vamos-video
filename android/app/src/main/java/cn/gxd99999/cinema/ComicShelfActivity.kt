@@ -108,13 +108,21 @@ class ComicShelfActivity : AppCompatActivity() {
 
         rv.layoutManager = GridLayoutManager(this, 2)
         adapter = ComicGridAdapter { comic ->
-            startActivity(
-                Intent(this, ComicReaderActivity::class.java)
-                    .putExtra("comic_id", comic.id)
-                    .putExtra("comic_title", comic.title)
-                    .putExtra("page_count", comic.pageCount)
-                    .putExtra("page_index", comic.pageIndex)
-            )
+            if (comic.isCollection) {
+                startActivity(
+                    Intent(this, ComicChaptersActivity::class.java)
+                        .putExtra("comic_id", comic.id)
+                        .putExtra("comic_title", comic.title)
+                )
+            } else {
+                startActivity(
+                    Intent(this, ComicReaderActivity::class.java)
+                        .putExtra("comic_id", comic.id)
+                        .putExtra("comic_title", comic.title)
+                        .putExtra("page_count", comic.pageCount)
+                        .putExtra("page_index", comic.pageIndex)
+                )
+            }
         }
         rv.adapter = adapter
 
@@ -434,15 +442,22 @@ class ComicShelfActivity : AppCompatActivity() {
         override fun onBindViewHolder(holder: ComicVH, position: Int) {
             val item = comics[position]
             ImageLoader.load(this@ComicShelfActivity, holder.ivPoster, item.coverUrl, maxWidth = 480)
+            val unitLabel = if (item.isCollection) "共 ${item.chapterCount} 话" else "${item.pageCount} 页"
             if (item.rankOrder != null) {
-                holder.tvBadge.text = "#${item.rankOrder} · ${item.pageCount} 页"
+                holder.tvBadge.text = "#${item.rankOrder} · $unitLabel"
                 holder.tvBadge.setTextColor(Color.parseColor("#E5A93C"))
             } else {
-                holder.tvBadge.text = "${item.pageCount} 页"
+                holder.tvBadge.text = unitLabel
                 holder.tvBadge.setTextColor(Color.WHITE)
             }
             holder.tvTitle.text = item.title
-            holder.tvSub.text = if (item.lastReadAt > 0) {
+            holder.tvSub.text = if (item.isCollection) {
+                if (item.lastReadAt > 0 && item.lastChapterIndex >= 0) {
+                    "读至第 ${item.lastChapterIndex + 1} 话 · 第 ${item.pageIndex + 1} 页"
+                } else {
+                    "共 ${item.chapterCount} 话 · ${item.pageCount} 页"
+                }
+            } else if (item.lastReadAt > 0) {
                 "读至 ${item.pageIndex + 1} / ${item.pageCount} 页"
             } else {
                 "未读 · ${item.pageCount} 页"

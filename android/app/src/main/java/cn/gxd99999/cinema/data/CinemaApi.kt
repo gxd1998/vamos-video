@@ -328,11 +328,14 @@ object CinemaApi {
                     rankOrder = if (o.isNull("rank_order")) null else o.optInt("rank_order"),
                     sourceType = o.optString("source_type"),
                     isPrivate = o.optBoolean("is_private", false),
+                    isCollection = o.optBoolean("is_collection", false),
+                    chapterCount = o.optInt("chapter_count", 1),
                     pageCount = o.optInt("page_count", 0),
                     fileSize = o.optLong("file_size", 0L),
                     pageIndex = o.optInt("page_index", 0),
                     percent = o.optDouble("percent", 0.0),
                     lastReadAt = o.optLong("last_read_at", 0L),
+                    lastChapterIndex = o.optInt("last_chapter_index", -1),
                     coverUrl = o.optString("cover_url")
                 )
             )
@@ -351,6 +354,47 @@ object CinemaApi {
         request(
             ctx,
             "/api/comics/$comicId/progress",
+            method = "POST",
+            jsonBody = JSONObject().put("page_index", pageIndex)
+        )
+    }
+
+    fun getComicChapters(ctx: Context, comicId: Int): ComicChaptersResp {
+        val obj = request(ctx, "/api/comics/$comicId/chapters")
+        val arr = obj.optJSONArray("chapters") ?: JSONArray()
+        val list = mutableListOf<ComicChapterItem>()
+        for (i in 0 until arr.length()) {
+            val o = arr.getJSONObject(i)
+            list.add(
+                ComicChapterItem(
+                    id = o.optInt("id"),
+                    chapterIndex = o.optInt("chapter_index", i),
+                    title = o.optString("title"),
+                    sourceType = o.optString("source_type"),
+                    pageCount = o.optInt("page_count", 0),
+                    fileSize = o.optLong("file_size", 0L),
+                    pageIndex = o.optInt("page_index", 0),
+                    percent = o.optDouble("percent", 0.0),
+                    lastReadAt = o.optLong("last_read_at", 0L),
+                    coverUrl = o.optString("cover_url")
+                )
+            )
+        }
+        return ComicChaptersResp(
+            id = obj.optInt("id", comicId),
+            title = obj.optString("title"),
+            chapterCount = obj.optInt("chapter_count", list.size),
+            pageCount = obj.optInt("page_count", 0),
+            coverUrl = obj.optString("cover_url"),
+            resumeChapterId = obj.optInt("resume_chapter_id", list.firstOrNull()?.id ?: 0),
+            chapters = list
+        )
+    }
+
+    fun saveComicChapterProgress(ctx: Context, comicId: Int, chapterId: Int, pageIndex: Int) {
+        request(
+            ctx,
+            "/api/comics/$comicId/chapters/$chapterId/progress",
             method = "POST",
             jsonBody = JSONObject().put("page_index", pageIndex)
         )

@@ -25,30 +25,37 @@
           />
           <div v-else class="comic-placeholder">第 {{ idx + 1 }} 页</div>
         </div>
+        <div v-if="nextChapter" class="comic-next-ch-bar" @click.stop>
+          <button class="hud-btn next-ch-cta" @click="switchChapter(nextChapter)">
+            下一话：{{ nextChapter.title }} →
+          </button>
+        </div>
       </div>
     </div>
 
     <!-- Paged Mode -->
     <div v-else class="comic-paged-wrap" @click.stop="onPagedClick">
       <img
-        :key="currentPage"
+        :key="`${activeChapter?.id || 0}-${currentPage}`"
         :src="pageUrl(currentPage)"
         class="comic-img-paged"
         decoding="async"
         :alt="`第 ${currentPage + 1} 页`"
       />
       <!-- Hidden prefetch for next 2 pages -->
-      <img v-if="currentPage + 1 < comic.page_count" :src="pageUrl(currentPage + 1)" style="display:none" />
-      <img v-if="currentPage + 2 < comic.page_count" :src="pageUrl(currentPage + 2)" style="display:none" />
+      <img v-if="currentPage + 1 < totalPages" :src="pageUrl(currentPage + 1)" style="display:none" />
+      <img v-if="currentPage + 2 < totalPages" :src="pageUrl(currentPage + 2)" style="display:none" />
     </div>
 
     <!-- Top HUD -->
     <div class="comic-hud top" :class="{ hidden: !hudVisible }" @click.stop>
       <div class="hud-left">
         <button class="hud-btn" @click="closeReader">← 返回</button>
-        <div class="hud-title">{{ comic.title }}</div>
+        <div class="hud-title">{{ displayTitle }}</div>
       </div>
       <div class="hud-right">
+        <button v-if="prevChapter" class="hud-btn" @click="switchChapter(prevChapter)">上一话</button>
+        <button v-if="nextChapter" class="hud-btn" @click="switchChapter(nextChapter)">下一话</button>
         <button class="hud-btn" @click="toggleMode">
           {{ readMode === 'scroll' ? '切换翻页' : '切换条漫' }}
         </button>
@@ -65,14 +72,14 @@
         type="range"
         class="page-slider"
         :min="0"
-        :max="Math.max(0, comic.page_count - 1)"
+        :max="Math.max(0, totalPages - 1)"
         :value="currentPage"
         @input="onSliderInput"
       />
-      <span class="page-counter">{{ currentPage + 1 }} / {{ comic.page_count }}</span>
+      <span class="page-counter">{{ currentPage + 1 }} / {{ totalPages }}</span>
       <button
         class="hud-btn"
-        :disabled="currentPage >= comic.page_count - 1"
+        :disabled="currentPage >= totalPages - 1"
         @click="jumpTo(currentPage + 1)"
       >
         下一页
@@ -87,21 +94,42 @@ import { apiFetch, getPrivateToken } from '../api'
 
 const props = defineProps({
   comic: { type: Object, required: true },
+  chapter: { type: Object, default: null },
+  chapters: { type: Array, default: () => [] },
 })
 const emit = defineEmits(['close', 'progress-saved'])
 
 const isWanHost = !/^(localhost|127\.|192\.168\.|10\.|100\.|172\.(1[6-9]|2\d|3[01])\.)/.test(window.location.hostname)
 
+const activeChapter = ref(props.chapter)
+const totalPages = computed(() => (activeChapter.value ? activeChapter.value.page_count : props.comic.page_count) || 0)
+const displayTitle = computed(() => {
+  if (activeChapter.value) {
+    return `第 ${activeChapter.value.chapter_index + 1} 话 · ${activeChapter.value.title}`
+  }
+  return props.comic.title
+})
+
+const chapterPos = computed(() => {
+  if (!activeChapter.value || !props.chapters?.length) return -1
+  return props.chapters.findIndex((c) => c.id === activeChapter.value.id)
+})
+const prevChapter = computed(() => (chapterPos.value > 0 ? props.chapters[chapterPos.value - 1] : null))
+const nextChapter = computed(() =>
+  chapterPos.value >= 0 && chapterPos.value + 1 < props.chapters.length ? props.chapters[chapterPos.value + 1] : null
+)
+
 const readMode = ref(localStorage.getItem('vamos_comic_mode') || 'scroll')
 const compressWidth = ref(isWanHost ? 1200 : 0)
-const currentPage = ref(Math.max(0, Math.min(props.comic.page_count - 1, props.comic.page_index || 0)))
+const initPage = activeChapter.value ? activeChapter.value.page_index || 0 : props.comic.page_index || 0
+const currentPage = ref(Math.max(0, Math.min(Math.max(0, totalPages.value - 1), initPage)))
 const hudVisible = ref(true)
 const scrollBox = ref(null)
 
 let saveTimer = null
 let scrollRaf = 0
 
-const pageIndices = computed(() => Array.from({ length: props.comic.page_count || 0 }, (_, i) => i))
+const pageIndices = computed(() => Array.from({ length: totalPages.value }, (_, i) => i))
 
 // Keep a generous 20-page rendered window around currentPage so even 774-page ZIPs use tiny RAM
 function shouldLoadScrollImg(idx) {
@@ -114,23 +142,52 @@ function pageUrl(idx) {
   if (compressWidth.value > 0) params.set('w', String(compressWidth.value))
   if (pt) params.set('pt', pt)
   const qs = params.toString()
+  if (activeChapter.value) {
+    return `/api/comics/${props.comic.id}/chapters/${activeChapter.value.id}/page/${idx}${qs ? '?' + qs : ''}`
+  }
   return `/api/comics/${props.comic.id}/page/${idx}${qs ? '?' + qs : ''}`
+}
+
+function progressEndpoint() {
+  if (activeChapter.value) {
+    return `/api/comics/${props.comic.id}/chapters/${activeChapter.value.id}/progress`
+  }
+  return `/api/comics/${props.comic.id}/progress`
+}
+
+function saveProgressNow() {
+  return apiFetch(progressEndpoint(), {
+    method: 'POST',
+    body: JSON.stringify({ page_index: currentPage.value }),
+  })
+    .then(() => emit('progress-saved'))
+    .catch(() => {})
 }
 
 function scheduleSave() {
   clearTimeout(saveTimer)
   saveTimer = setTimeout(() => {
-    apiFetch(`/api/comics/${props.comic.id}/progress`, {
-      method: 'POST',
-      body: JSON.stringify({ page_index: currentPage.value }),
-    })
-      .then(() => emit('progress-saved'))
-      .catch(() => {})
+    saveProgressNow()
   }, 600)
 }
 
+function switchChapter(targetCh) {
+  if (!targetCh) return
+  clearTimeout(saveTimer)
+  saveProgressNow()
+  activeChapter.value = targetCh
+  currentPage.value = Math.max(0, Math.min(Math.max(0, (targetCh.page_count || 1) - 1), targetCh.page_index || 0))
+  nextTick(() => {
+    if (readMode.value === 'scroll') {
+      const el = document.getElementById('comic-pg-' + currentPage.value)
+      if (el) el.scrollIntoView({ behavior: 'instant', block: 'start' })
+      else if (scrollBox.value) scrollBox.value.scrollTop = 0
+    }
+  })
+}
+
 function jumpTo(idx) {
-  const clamped = Math.max(0, Math.min((props.comic.page_count || 1) - 1, idx))
+  const clamped = Math.max(0, Math.min(Math.max(0, totalPages.value - 1), idx))
   currentPage.value = clamped
   scheduleSave()
   if (readMode.value === 'scroll') {
@@ -214,12 +271,7 @@ function onKeyDown(e) {
 
 function closeReader() {
   clearTimeout(saveTimer)
-  apiFetch(`/api/comics/${props.comic.id}/progress`, {
-    method: 'POST',
-    body: JSON.stringify({ page_index: currentPage.value }),
-  })
-    .then(() => emit('progress-saved'))
-    .catch(() => {})
+  saveProgressNow()
   emit('close')
 }
 
@@ -350,5 +402,19 @@ onBeforeUnmount(() => {
   color: var(--accent);
   min-width: 72px;
   text-align: center;
+}
+.comic-next-ch-bar {
+  width: 100%;
+  padding: 28px 16px 40px;
+  display: flex;
+  justify-content: center;
+}
+.next-ch-cta {
+  background: var(--accent);
+  color: #090b10;
+  border-color: var(--accent);
+  font-weight: 700;
+  padding: 10px 20px;
+  font-size: 13px;
 }
 </style>

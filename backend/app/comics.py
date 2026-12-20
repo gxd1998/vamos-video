@@ -7,6 +7,7 @@ import mimetypes
 import re
 import threading
 import time
+import unicodedata
 import zipfile
 from pathlib import Path
 from typing import Any, Optional
@@ -47,11 +48,24 @@ _RANK_PREFIX_RE = re.compile(r"^(?:#|\[)?(\d{1,5})(?:\])?[\s._\-—、]+(.+)$")
 
 
 def _norm_match_key(name: str) -> str:
-    s = _unescape_text(name).strip().lower()
+    s = unicodedata.normalize("NFC", _unescape_text(name))
+    s = re.sub(r"\s+", " ", s).strip().lower()
     for ext in (".zip", ".cbz"):
         if s.endswith(ext):
             s = s[:-len(ext)]
     return s.strip()
+
+
+def _register_rank_value(rank_map: dict[str, int], val: str, rank: int) -> None:
+    k = _norm_match_key(val)
+    if k and k not in rank_map:
+        rank_map[k] = rank
+    # Also register top-level collection folder if written as "CollectionDir/chapter.zip"
+    if "/" in val or "\\" in val:
+        top = val.replace("\\", "/").split("/", 1)[0]
+        tk = _norm_match_key(top)
+        if tk and tk not in rank_map:
+            rank_map[tk] = rank
 
 
 def _load_root_rank_map(root_dir: Path) -> dict[str, int]:
@@ -71,17 +85,13 @@ def _load_root_rank_map(root_dir: Path) -> dict[str, int]:
             if isinstance(items, list):
                 for idx, entry in enumerate(items, start=1):
                     if isinstance(entry, str):
-                        k = _norm_match_key(entry)
-                        if k and k not in rank_map:
-                            rank_map[k] = idx
+                        _register_rank_value(rank_map, entry, idx)
                     elif isinstance(entry, dict):
                         r = int(entry.get("rank") or idx)
                         for field in ("file", "filename", "name", "title"):
                             val = entry.get(field)
                             if isinstance(val, str) and val.strip():
-                                k = _norm_match_key(val)
-                                if k and k not in rank_map:
-                                    rank_map[k] = r
+                                _register_rank_value(rank_map, val, r)
         except Exception as exc:
             logger.warning("Failed to parse %s: %s", json_path, exc)
 
@@ -99,13 +109,9 @@ def _load_root_rank_map(root_dir: Path) -> dict[str, int]:
                     left, right = line.split("\t", 1)
                     if left.strip().isdigit() and right.strip():
                         r_num = int(left.strip())
-                        k = _norm_match_key(right)
-                        if k and k not in rank_map:
-                            rank_map[k] = r_num
+                        _register_rank_value(rank_map, right, r_num)
                         continue
-                k = _norm_match_key(line)
-                if k and k not in rank_map:
-                    rank_map[k] = seq
+                _register_rank_value(rank_map, line, seq)
         except Exception as exc:
             logger.warning("Failed to parse %s: %s", txt_path, exc)
 
@@ -249,6 +255,96 @@ def _comic_norm_keys(entry_name: str, is_file: bool, display_title: str) -> set[
     return keys
 
 
+def _scan_chapter_entry(
+    ch_entry: Path,
+    existing_chapters: dict[str, dict[str, Any]],
+) -> Optional[dict[str, Any]]:
+    ch_is_file = ch_entry.is_file()
+    ch_key = f"ch:{ch_entry.resolve()}"
+    ch_title = _unescape_text(ch_entry.stem if ch_is_file else ch_entry.name).strip()
+
+    if ch_is_file and ch_entry.suffix.lower() in COMIC_ARCHIVE_EXTS:
+        ch_source = "zip"
+        try:
+            st = ch_entry.stat()
+        except OSError:
+            return None
+        f_size = st.st_size
+        f_mtime = int(st.st_mtime)
+        dir_pages: list[str] = []
+    elif ch_entry.is_dir():
+        img_files = [
+            p for p in ch_entry.rglob("*")
+            if p.is_file() and _is_valid_image_entry(p.relative_to(ch_entry).as_posix())
+        ]
+        if not img_files:
+            return None
+        ch_source = "dir"
+        dir_pages = sorted([p.relative_to(ch_entry).as_posix() for p in img_files], key=_natural_sort_key)
+        f_size = sum(p.stat().st_size for p in img_files)
+        f_mtime = max(int(p.stat().st_mtime) for p in img_files)
+    else:
+        return None
+
+    prev = existing_chapters.get(ch_key)
+    if (
+        prev
+        and prev["file_size"] == f_size
+        and prev["mtime"] == f_mtime
+        and prev["cover_path"]
+        and Path(prev["cover_path"]).exists()
+    ):
+        return {
+            "chapter_key": ch_key,
+            "title": ch_title,
+            "source_type": ch_source,
+            "abs_path": str(ch_entry.resolve()),
+            "page_count": int(prev["page_count"]),
+            "file_size": f_size,
+            "mtime": f_mtime,
+            "cover_path": prev["cover_path"],
+            "pages_json": None,  # unchanged
+            "prev_id": int(prev["id"]),
+        }
+
+    try:
+        if ch_source == "zip":
+            with zipfile.ZipFile(ch_entry, "r") as zf:
+                pages = sorted(
+                    [
+                        info.filename
+                        for info in zf.infolist()
+                        if not info.is_dir() and _is_valid_image_entry(info.filename)
+                    ],
+                    key=_natural_sort_key,
+                )
+                if not pages:
+                    return None
+                first_bytes = zf.read(pages[0])
+        else:
+            pages = dir_pages
+            first_bytes = (ch_entry / pages[0]).read_bytes()
+
+        ckey = hashlib.md5(f"{ch_key}:{f_size}:{f_mtime}".encode("utf-8")).hexdigest()
+        cover_path = _make_cover_webp(first_bytes, ckey)
+    except Exception as exc:
+        logger.warning("Failed to scan comic chapter %s: %s", ch_entry, exc)
+        return None
+
+    return {
+        "chapter_key": ch_key,
+        "title": ch_title,
+        "source_type": ch_source,
+        "abs_path": str(ch_entry.resolve()),
+        "page_count": len(pages),
+        "file_size": f_size,
+        "mtime": f_mtime,
+        "cover_path": cover_path,
+        "pages_json": json.dumps(pages, ensure_ascii=False),
+        "prev_id": int(prev["id"]) if prev else None,
+    }
+
+
 def scan_comics_library() -> dict[str, Any]:
     if not _comic_scan_lock.acquire(blocking=False):
         return {"skipped": True}
@@ -263,7 +359,13 @@ def scan_comics_library() -> dict[str, Any]:
         with db_session() as conn:
             existing = {
                 r["comic_key"]: dict(r)
-                for r in conn.execute("SELECT id, comic_key, file_size, mtime, cover_path FROM comics").fetchall()
+                for r in conn.execute("SELECT id, comic_key, source_type, file_size, mtime, cover_path FROM comics").fetchall()
+            }
+            existing_chapters = {
+                r["chapter_key"]: dict(r)
+                for r in conn.execute(
+                    "SELECT id, comic_id, chapter_key, page_count, file_size, mtime, cover_path FROM comic_chapters"
+                ).fetchall()
             }
 
         # Discover all buckets (day/*, year/*, and optional direct root entries)
@@ -289,12 +391,138 @@ def scan_comics_library() -> dict[str, Any]:
         global_by_norm_key: dict[tuple[bool, str], int] = {}
 
         for entry, b_type, b_key, is_private, rank_map in work_items:
+            is_file = entry.is_file()
+            title, rank_order = _resolve_comic_title_and_rank(entry.name, is_file, rank_map)
+            comic_key = f"{'priv' if is_private else 'pub'}:{entry.resolve()}"
+            nkeys = _comic_norm_keys(entry.name, is_file, title)
+            prev = existing.get(comic_key)
+
+            # Check if entry is a multi-chapter collection folder (contains child zip/cbz or image subdirs)
+            if entry.is_dir():
+                child_entries = [
+                    p for p in sorted(entry.iterdir(), key=lambda x: _natural_sort_key(x.name))
+                    if not p.name.startswith(".")
+                    and ((p.is_file() and p.suffix.lower() in COMIC_ARCHIVE_EXTS) or p.is_dir())
+                ]
+                scanned_chapters: list[dict[str, Any]] = []
+                for ch_entry in child_entries:
+                    ch_info = _scan_chapter_entry(ch_entry, existing_chapters)
+                    if ch_info:
+                        scanned_chapters.append(ch_info)
+
+                if scanned_chapters:
+                    discovered_keys.add(comic_key)
+                    total_pages = sum(c["page_count"] for c in scanned_chapters)
+                    total_size = sum(c["file_size"] for c in scanned_chapters)
+                    max_mtime = max(c["mtime"] for c in scanned_chapters)
+                    cover_path = scanned_chapters[0]["cover_path"]
+                    ch_count = len(scanned_chapters)
+
+                    with db_session() as conn:
+                        if prev:
+                            comic_id = int(prev["id"])
+                            conn.execute(
+                                """
+                                UPDATE comics
+                                SET title=?, source_type='collection', abs_path=?, is_private=?,
+                                    bucket_type=?, bucket_key=?, rank_order=?, chapter_count=?,
+                                    page_count=?, file_size=?, mtime=?, cover_path=?, pages_json='[]', updated_at=?
+                                WHERE id=?
+                                """,
+                                (
+                                    title, str(entry.resolve()), int(is_private),
+                                    b_type, b_key, rank_order, ch_count,
+                                    total_pages, total_size, max_mtime, cover_path, now, comic_id,
+                                ),
+                            )
+                        else:
+                            cur = conn.execute(
+                                """
+                                INSERT INTO comics(
+                                    comic_key, title, source_type, abs_path, is_private, bucket_type, bucket_key,
+                                    rank_order, chapter_count, page_count, file_size, mtime, cover_path, pages_json,
+                                    added_at, updated_at
+                                ) VALUES(?, ?, 'collection', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', ?, ?)
+                                """,
+                                (
+                                    comic_key, title, str(entry.resolve()), int(is_private), b_type, b_key,
+                                    rank_order, ch_count, total_pages, total_size, max_mtime, cover_path,
+                                    max_mtime, now,
+                                ),
+                            )
+                            comic_id = int(cur.lastrowid)
+
+                        kept_ch_keys: set[str] = set()
+                        for ch_idx, ch in enumerate(scanned_chapters):
+                            kept_ch_keys.add(ch["chapter_key"])
+                            if ch["prev_id"] is not None:
+                                if ch["pages_json"] is None:
+                                    conn.execute(
+                                        """
+                                        UPDATE comic_chapters
+                                        SET comic_id=?, chapter_index=?, title=?
+                                        WHERE id=?
+                                        """,
+                                        (comic_id, ch_idx, ch["title"], ch["prev_id"]),
+                                    )
+                                else:
+                                    conn.execute(
+                                        """
+                                        UPDATE comic_chapters
+                                        SET comic_id=?, chapter_index=?, title=?, source_type=?, abs_path=?,
+                                            page_count=?, file_size=?, mtime=?, cover_path=?, pages_json=?, updated_at=?
+                                        WHERE id=?
+                                        """,
+                                        (
+                                            comic_id, ch_idx, ch["title"], ch["source_type"], ch["abs_path"],
+                                            ch["page_count"], ch["file_size"], ch["mtime"], ch["cover_path"],
+                                            ch["pages_json"], now, ch["prev_id"],
+                                        ),
+                                    )
+                            else:
+                                conn.execute(
+                                    """
+                                    INSERT INTO comic_chapters(
+                                        comic_id, chapter_key, chapter_index, title, source_type, abs_path,
+                                        page_count, file_size, mtime, cover_path, pages_json, updated_at
+                                    ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                    """,
+                                    (
+                                        comic_id, ch["chapter_key"], ch_idx, ch["title"], ch["source_type"],
+                                        ch["abs_path"], ch["page_count"], ch["file_size"], ch["mtime"],
+                                        ch["cover_path"], ch["pages_json"], now,
+                                    ),
+                                )
+
+                        for row in conn.execute(
+                            "SELECT id, chapter_key FROM comic_chapters WHERE comic_id = ?",
+                            (comic_id,),
+                        ).fetchall():
+                            if row["chapter_key"] not in kept_ch_keys:
+                                conn.execute("DELETE FROM comic_chapters WHERE id = ?", (row["id"],))
+
+                        conn.execute(
+                            """
+                            INSERT INTO comic_rankings(bucket_type, bucket_key, comic_id, rank_order)
+                            VALUES(?, ?, ?, ?)
+                            ON CONFLICT(bucket_type, bucket_key, comic_id) DO UPDATE SET rank_order = excluded.rank_order
+                            """,
+                            (b_type, b_key, comic_id, rank_order),
+                        )
+
+                    local_comics_by_bucket.setdefault((b_type, b_key), []).append((comic_id, rank_order, nkeys))
+                    for nk in nkeys:
+                        if (is_private, nk) not in global_by_norm_key:
+                            global_by_norm_key[(is_private, nk)] = comic_id
+                    scanned += 1
+                    _comic_scan_state["scanned"] = scanned
+                    continue
+
+            # Regular single-chapter comic (.zip/.cbz or flat image folder)
             source_type = ""
             pages: list[str] = []
             f_size = 0
             f_mtime = 0
-            is_file = entry.is_file()
-            title, rank_order = _resolve_comic_title_and_rank(entry.name, is_file, rank_map)
 
             if is_file and entry.suffix.lower() in COMIC_ARCHIVE_EXTS:
                 source_type = "zip"
@@ -321,14 +549,12 @@ def scan_comics_library() -> dict[str, Any]:
             else:
                 continue
 
-            comic_key = f"{'priv' if is_private else 'pub'}:{entry.resolve()}"
             discovered_keys.add(comic_key)
-            nkeys = _comic_norm_keys(entry.name, is_file, title)
 
-            prev = existing.get(comic_key)
-            comic_id: int
+            comic_id = 0
             if (
                 prev
+                and prev["source_type"] == source_type
                 and prev["file_size"] == f_size
                 and prev["mtime"] == f_mtime
                 and prev["cover_path"]
@@ -337,7 +563,7 @@ def scan_comics_library() -> dict[str, Any]:
                 comic_id = int(prev["id"])
                 with db_session() as conn:
                     conn.execute(
-                        "UPDATE comics SET title=?, bucket_type=?, bucket_key=?, rank_order=? WHERE id=?",
+                        "UPDATE comics SET title=?, bucket_type=?, bucket_key=?, rank_order=?, chapter_count=1 WHERE id=?",
                         (title, b_type, b_key, rank_order, comic_id),
                     )
                     conn.execute(
@@ -381,7 +607,8 @@ def scan_comics_library() -> dict[str, Any]:
                             """
                             UPDATE comics
                             SET title=?, source_type=?, abs_path=?, is_private=?, bucket_type=?, bucket_key=?,
-                                rank_order=?, page_count=?, file_size=?, mtime=?, cover_path=?, pages_json=?, updated_at=?
+                                rank_order=?, chapter_count=1, page_count=?, file_size=?, mtime=?, cover_path=?,
+                                pages_json=?, updated_at=?
                             WHERE id=?
                             """,
                             (
@@ -395,8 +622,9 @@ def scan_comics_library() -> dict[str, Any]:
                             """
                             INSERT INTO comics(
                                 comic_key, title, source_type, abs_path, is_private, bucket_type, bucket_key,
-                                rank_order, page_count, file_size, mtime, cover_path, pages_json, added_at, updated_at
-                            ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                rank_order, chapter_count, page_count, file_size, mtime, cover_path, pages_json,
+                                added_at, updated_at
+                            ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?)
                             """,
                             (
                                 comic_key, title, source_type, str(entry.resolve()), int(is_private), b_type, b_key,
