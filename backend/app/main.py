@@ -25,6 +25,7 @@ from .media_utils import (
     extract_internal_subtitle_to_vtt,
     get_hw_accel_mode,
     guess_video_mime,
+    iter_file_range,
     shift_vtt_timestamps,
 )
 from .scanner import get_scan_status, trigger_scan_async
@@ -725,10 +726,46 @@ async def api_direct_stream(
 ):
     unlocked = _unlocked(x_private_token, pt)
     _, video_path = _load_file_for_access(file_id, unlocked)
+    file_size = (await asyncio.to_thread(video_path.stat)).st_size
     mime = guess_video_mime(video_path)
-    # Starlette 0.41 FileResponse handles GET/HEAD/Range (206) asynchronously in anyio's threadpool
-    # without blocking the event loop on concurrent MKV header + tail Cues range requests.
-    return FileResponse(path=str(video_path), media_type=mime)
+    range_header = request.headers.get("range")
+
+    start = 0
+    end = file_size - 1
+    status_code = 200
+    headers: dict[str, str] = {"Accept-Ranges": "bytes"}
+
+    if range_header:
+        m = re.match(r"bytes=(\d*)-(\d*)", range_header.strip())
+        if not m:
+            raise HTTPException(status_code=416, detail="Invalid Range")
+        start_s, end_s = m.group(1), m.group(2)
+        if start_s == "" and end_s != "":
+            suffix = int(end_s)
+            start = max(0, file_size - suffix)
+            end = file_size - 1
+        else:
+            start = int(start_s) if start_s else 0
+            end = int(end_s) if end_s else file_size - 1
+        if start >= file_size or end < start:
+            raise HTTPException(status_code=416, headers={"Content-Range": f"bytes */{file_size}"})
+        end = min(end, file_size - 1)
+        status_code = 206
+        headers["Content-Range"] = f"bytes {start}-{end}/{file_size}"
+
+    headers["Content-Length"] = str(max(0, end - start + 1))
+
+    if request.method == "HEAD":
+        return Response(status_code=status_code, media_type=mime, headers=headers)
+
+    # StreamingResponse runs listen_for_disconnect(receive) concurrently and immediately
+    # cancels iter_file_range on client seek/abort, closing the fd synchronously in finally.
+    return StreamingResponse(
+        iter_file_range(video_path, start, end, request=request),
+        status_code=status_code,
+        media_type=mime,
+        headers=headers,
+    )
 
 
 @app.get("/api/webstream/{file_id}")
@@ -780,7 +817,10 @@ async def api_web_stream(
                     proc.kill()
                 except ProcessLookupError:
                     pass
-                await proc.wait()
+                try:
+                    await asyncio.shield(asyncio.wait_for(proc.wait(), timeout=3.0))
+                except BaseException:
+                    pass
 
     return StreamingResponse(
         stream_gen(),

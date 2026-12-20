@@ -349,13 +349,61 @@ def build_web_stream_cmd(
     return cmd
 
 
-async def iter_file_range(path: Path, start: int, end: int, chunk_size: int = 256 * 1024) -> AsyncIterator[bytes]:
-    remaining = end - start + 1
-    with path.open("rb") as f:
-        f.seek(start)
+async def iter_file_range(
+    path: Path,
+    start: int,
+    end: int,
+    request: object = None,
+    chunk_size: int = 256 * 1024,
+) -> AsyncIterator[bytes]:
+    """
+    Non-blocking, disconnect-safe file range streamer.
+    - Offloads blocking disk I/O to worker threads so the asyncio loop never stalls.
+    - Serializes read/close with a Lock and shields close in `finally` with
+      anyio.CancelScope(shield=True) so task cancellation on client disconnect
+      never leaks fds and never raises 'close() called during concurrent operation'.
+    """
+    import asyncio
+    import threading
+    import anyio
+
+    io_lock = threading.Lock()
+    closed = False
+    f = await asyncio.to_thread(path.open, "rb")
+
+    def _seek(pos: int) -> None:
+        with io_lock:
+            if not closed:
+                f.seek(pos)
+
+    def _read(n: int) -> bytes:
+        with io_lock:
+            if closed:
+                return b""
+            return f.read(n)
+
+    def _close() -> None:
+        nonlocal closed
+        with io_lock:
+            if not closed:
+                closed = True
+                try:
+                    f.close()
+                except Exception:
+                    pass
+
+    try:
+        if start > 0:
+            await asyncio.to_thread(_seek, start)
+        remaining = end - start + 1
         while remaining > 0:
-            data = f.read(min(chunk_size, remaining))
+            if request is not None and await request.is_disconnected():  # type: ignore[attr-defined]
+                break
+            data = await asyncio.to_thread(_read, min(chunk_size, remaining))
             if not data:
                 break
             remaining -= len(data)
             yield data
+    finally:
+        with anyio.CancelScope(shield=True):
+            await asyncio.to_thread(_close)
