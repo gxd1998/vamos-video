@@ -158,6 +158,23 @@ def _serialize_file(row: Any, progress_row: Optional[Any] = None, pt: Optional[s
             }
         )
 
+    # Disambiguate duplicate subtitle labels (e.g. multiple untitled chi PGS tracks)
+    label_totals: dict[str, int] = {}
+    for sub in subtitles:
+        lbl = sub["label"]
+        label_totals[lbl] = label_totals.get(lbl, 0) + 1
+    label_seen: dict[str, int] = {}
+    for sub in subtitles:
+        lbl = sub["label"]
+        if label_totals[lbl] > 1:
+            idx = label_seen.get(lbl, 0) + 1
+            label_seen[lbl] = idx
+            if " (" in lbl:
+                head, tail = lbl.split(" (", 1)
+                sub["label"] = f"{head} #{idx} ({tail}"
+            else:
+                sub["label"] = f"{lbl} #{idx}"
+
     pos = float(progress_row["position_sec"]) if progress_row else 0.0
     dur = float(row["duration"] or (progress_row["duration_sec"] if progress_row else 0.0))
     pct = round(min(100.0, (pos / dur) * 100.0), 1) if dur > 0 and pos > 0 else 0.0

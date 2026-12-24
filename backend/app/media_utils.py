@@ -276,7 +276,7 @@ def build_web_stream_cmd(
     if burn_sub_stream_index is not None:
         cmd += [
             "-filter_complex",
-            f"[0:v:0]scale=-2:'min({max_height},ih)'[v];[0:{burn_sub_stream_index}]scale=-2:'min({max_height},ih)'[s];[v][s]overlay=eof_action=pass,format=yuv420p[out]",
+            f"[0:v:0]scale=-2:'min({max_height},ih)'[v];[0:{burn_sub_stream_index}]scale=-2:'min({max_height},ih)'[s];[v][s]overlay=x=(W-w)/2:y=(H-h)/2:eof_action=pass,format=yuv420p[out]",
             "-map", "[out]",
             "-map", audio_map,
         ]
