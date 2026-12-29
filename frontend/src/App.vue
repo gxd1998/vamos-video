@@ -1,5 +1,14 @@
 <template>
-  <div>
+  <!-- Checking Auth -->
+  <div v-if="authChecking" class="empty-state" style="min-height:100vh;display:grid;place-items:center">
+    加载中...
+  </div>
+
+  <!-- Login Gate -->
+  <LoginView v-else-if="!currentUser" @logged-in="onLoggedIn" />
+
+  <!-- Main Cinema App -->
+  <div v-else>
     <!-- Top Navbar -->
     <header class="navbar">
       <div class="nav-left">
@@ -18,7 +27,7 @@
             :class="{ active: activeLib === lib.key, private: lib.is_private }"
             @click="selectLib(lib.key)"
           >
-            {{ lib.is_private ? '🔒 ' : '' }}{{ lib.label }} ({{ lib.item_count }})
+            {{ lib.is_private ? '🔒 ' : '' }}{{ lib.label }}<template v-if="lib.key !== 'anime' || lib.item_count > 0"> ({{ lib.item_count }})</template>
           </button>
           <button
             v-if="comicBuckets.total_count > 0 || comics.length > 0 || unlocked"
@@ -28,13 +37,6 @@
           >
             {{ comicsHasPrivateOnly ? '🔒 ' : '' }}漫画 ({{ comicBuckets.total_count || comics.length }})
           </button>
-          <button
-            class="nav-tab"
-            :class="{ active: activeLib === 'livetv' }"
-            @click="selectLib('livetv')"
-          >
-            📺 直播
-          </button>
         </nav>
       </div>
 
@@ -42,34 +44,64 @@
         <input
           class="search-box"
           v-model="searchQuery"
-          placeholder="搜索片名 / 番号 / 番剧..."
+          :placeholder="activeLib === 'anime' ? '搜索在线/本地番剧...' : '搜索片名 / 番号 / 番剧...'"
           @input="debouncedLoadItems"
         />
-        <button class="btn" @click="toggleSort" title="切换排序">
+        <button v-if="activeLib !== 'anime' && activeLib !== 'comics'" class="btn" @click="toggleSort" title="切换排序">
           {{ sortBy === 'recent' ? '按最新' : '按片名' }}
         </button>
-        <button class="btn" :disabled="scanStatus.running" @click="triggerScan">
+        <button v-if="currentUser.is_admin" class="btn" :disabled="scanStatus.running" @click="triggerScan">
           {{ scanStatus.running ? '扫描中...' : '↻ 扫描' }}
         </button>
         <button
+          v-if="currentUser.can_access_private"
           class="btn"
           :class="{ 'btn-danger-soft': unlocked }"
           @click="onPrivateBtnClick"
         >
           {{ unlocked ? '🔓 上锁' : '🔒 私密' }}
         </button>
-        <button class="btn" @click="modalMode = 'settings'">⚙</button>
+        <button class="btn" @click="modalMode = 'settings'" title="设置">⚙</button>
+        <button class="btn" @click="logout" :title="`当前账号：${currentUser.display_name}，点击退出`">
+          👤 {{ currentUser.display_name }} · 退出
+        </button>
       </div>
     </header>
 
     <main class="container">
-      <!-- Continue Watching -->
-      <section v-if="continueList.length && activeLib === 'all' && !searchQuery.trim()">
+      <!-- Continue Watching (Local + Online Anime merged) -->
+      <section v-if="(continueList.length || animeContinueList.length) && activeLib === 'all' && !searchQuery.trim()">
         <div class="section-header">
           <h2>继续观看</h2>
-          <span class="section-sub">与手机 / 电视端进度实时同步</span>
+          <span class="section-sub">{{ currentUser.display_name }} 的专属进度 · 多端实时同步</span>
         </div>
         <div class="continue-grid">
+          <!-- Online Anime Continue Cards -->
+          <div
+            v-for="ac in animeContinueList"
+            :key="`anime-${ac.subject_id}`"
+            class="continue-card"
+            @click="openAnimeFromContinue(ac.subject_id)"
+          >
+            <div class="thumb-box">
+              <img v-if="ac.cover_url" :src="ac.cover_url" loading="lazy" />
+              <div class="play-overlay"><div class="play-circle">▶</div></div>
+              <span class="badge-top-right">在线追番</span>
+              <div class="progress-bar">
+                <div class="progress-bar-fill" :style="{ width: ac.percent + '%' }"></div>
+              </div>
+            </div>
+            <div class="card-body">
+              <div class="card-title">
+                {{ ac.subject_title }} · 第 {{ Number.isInteger(ac.ep_sort) ? ac.ep_sort : ac.ep_sort }} 集
+              </div>
+              <div class="card-meta">
+                看到 {{ formatTime(ac.position_sec) }}<span v-if="ac.duration_sec"> / {{ formatTime(ac.duration_sec) }}</span>
+              </div>
+            </div>
+          </div>
+
+          <!-- Local Media Continue Cards -->
           <div
             v-for="c in continueList"
             :key="c.file_id"
@@ -99,9 +131,17 @@
         </div>
       </section>
 
-      <!-- Live TV View -->
-      <section v-if="activeLib === 'livetv'">
-        <LiveTvView @toast="showToast" />
+      <!-- Anime Channel (Merged: Online AnimeFlow + Local Animation) -->
+      <section v-if="activeLib === 'anime'">
+        <AnimeHubView
+          :local-items="items"
+          :external-query="animeSearchQuery"
+          :open-subject-request="pendingAnimeSubjectId"
+          @open-local-item="openDetail"
+          @progress-saved="loadAnimeContinue"
+          @consumed-subject="pendingAnimeSubjectId = 0"
+          @toast="showToast"
+        />
       </section>
 
       <!-- Comics Shelf -->
@@ -123,7 +163,7 @@
             <button class="btn" :class="{ 'btn-primary': comicSort === 'title' }" @click="setComicSort('title')">
               按名称
             </button>
-            <button v-if="unlocked" class="btn" @click="openComicOrderEditor">
+            <button v-if="unlocked && currentUser.is_admin" class="btn" @click="openComicOrderEditor">
               ⚙ 排序清单
             </button>
           </div>
@@ -132,25 +172,13 @@
         <!-- Day / Year Mode Tabs + Period Pills -->
         <div v-if="unlocked || comicBuckets.total_count > 0" style="display:flex;flex-direction:column;gap:10px;margin-bottom:18px">
           <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-            <button
-              class="nav-tab"
-              :class="{ active: comicBucketType === 'day' }"
-              @click="selectComicBucketType('day')"
-            >
+            <button class="nav-tab" :class="{ active: comicBucketType === 'day' }" @click="selectComicBucketType('day')">
               📅 日榜 ({{ comicBuckets.days.length }}天)
             </button>
-            <button
-              class="nav-tab"
-              :class="{ active: comicBucketType === 'year' }"
-              @click="selectComicBucketType('year')"
-            >
+            <button class="nav-tab" :class="{ active: comicBucketType === 'year' }" @click="selectComicBucketType('year')">
               🏆 年榜 ({{ comicBuckets.years.length }}年)
             </button>
-            <button
-              class="nav-tab"
-              :class="{ active: comicBucketType === 'all' }"
-              @click="selectComicBucketType('all')"
-            >
+            <button class="nav-tab" :class="{ active: comicBucketType === 'all' }" @click="selectComicBucketType('all')">
               📚 全部 ({{ comicBuckets.total_count }})
             </button>
           </div>
@@ -189,15 +217,10 @@
         </div>
 
         <div v-if="!comics.length" class="empty-state">
-          暂无可见漫画。如漫画位于私密目录，请先点击右上角「🔒 私密」解锁。
+          暂无可见漫画。
         </div>
         <div v-else class="media-grid">
-          <div
-            v-for="c in comics"
-            :key="c.id"
-            class="media-card"
-            @click="openComicCard(c)"
-          >
+          <div v-for="c in comics" :key="c.id" class="media-card" @click="openComicCard(c)">
             <div class="poster-box">
               <img v-if="c.cover_url" :src="withPt(c.cover_url)" :alt="c.title" loading="lazy" />
               <div v-else class="poster-placeholder">{{ c.title }}</div>
@@ -238,9 +261,7 @@
           v-if="comicTotalPages > 1"
           style="display:flex;justify-content:center;align-items:center;gap:8px;flex-wrap:wrap;margin-top:26px;padding-bottom:12px"
         >
-          <button class="btn" :disabled="comicPage <= 1" @click="goComicPage(comicPage - 1)">
-            ← 上一页
-          </button>
+          <button class="btn" :disabled="comicPage <= 1" @click="goComicPage(comicPage - 1)">← 上一页</button>
           <template v-for="(p, idx) in comicPageNumbers" :key="`${p}-${idx}`">
             <span v-if="p === '...'" style="color:var(--muted);padding:0 4px">…</span>
             <button
@@ -253,12 +274,8 @@
               {{ p }}
             </button>
           </template>
-          <button class="btn" :disabled="comicPage >= comicTotalPages" @click="goComicPage(comicPage + 1)">
-            下一页 →
-          </button>
-          <span class="section-sub" style="margin-left:6px">
-            共 {{ comicTotal }} 部（每页 {{ comicPageSize }} 部）
-          </span>
+          <button class="btn" :disabled="comicPage >= comicTotalPages" @click="goComicPage(comicPage + 1)">下一页 →</button>
+          <span class="section-sub" style="margin-left:6px">共 {{ comicTotal }} 部（每页 {{ comicPageSize }} 部）</span>
         </div>
       </section>
 
@@ -274,12 +291,7 @@
           暂无匹配的影片，可以点击右上角「扫描」刷新媒体目录。
         </div>
         <div v-else class="media-grid" :class="{ 'wide-mode': isWideGrid }">
-          <div
-            v-for="item in items"
-            :key="item.id"
-            class="media-card"
-            @click="openDetail(item.id)"
-          >
+          <div v-for="item in items" :key="item.id" class="media-card" @click="openDetail(item.id)">
             <div class="poster-box" :class="{ wide: isWideGrid }">
               <img v-if="item.cover_url" :src="withPt(item.cover_url)" :alt="item.title" loading="lazy" />
               <div v-else class="poster-placeholder">{{ item.title }}</div>
@@ -355,7 +367,7 @@
           class="input"
           rows="13"
           v-model="comicOrderText"
-          placeholder="例如：&#10;【たことかいと】きみの全てを奪うまで.zip&#10;【チョコロ】彼女のスマホを覗いただけなのに.zip"
+          placeholder="例如：&#10;【たことかいと】きみの全てを奪うまで.zip"
           style="font-family:ui-monospace,monospace;font-size:12px;margin-bottom:14px"
         ></textarea>
         <div style="display:flex;justify-content:flex-end;gap:10px">
@@ -372,6 +384,7 @@
       v-if="modalMode"
       :mode="modalMode"
       :scan-status="scanStatus"
+      :current-user="currentUser"
       @close="modalMode = ''"
       @unlocked="onPrivateUnlocked"
       @scan="triggerScan"
@@ -384,14 +397,18 @@
 
 <script setup>
 import { computed, onMounted, ref } from 'vue'
-import { apiFetch, setPrivateToken, withPt } from './api'
+import { apiFetch, setAuthExpiredHandler, setPrivateToken, withPt } from './api'
 import { formatRemain, formatResolution, formatTime } from './utils'
+import LoginView from './components/LoginView.vue'
+import AnimeHubView from './components/AnimeHubView.vue'
 import ItemDetailModal from './components/ItemDetailModal.vue'
 import VideoPlayerModal from './components/VideoPlayerModal.vue'
 import ComicReaderModal from './components/ComicReaderModal.vue'
 import ComicChaptersModal from './components/ComicChaptersModal.vue'
-import LiveTvView from './components/LiveTvView.vue'
 import SettingsPinModals from './components/SettingsPinModals.vue'
+
+const authChecking = ref(true)
+const currentUser = ref(null)
 
 const libraries = ref([])
 const comics = ref([])
@@ -412,9 +429,12 @@ const savingComicOrder = ref(false)
 const unlocked = ref(false)
 const activeLib = ref('all')
 const searchQuery = ref('')
+const animeSearchQuery = ref('')
+const pendingAnimeSubjectId = ref(0)
 const sortBy = ref('recent')
 const items = ref([])
 const continueList = ref([])
+const animeContinueList = ref([])
 const loading = ref(true)
 const scanStatus = ref({ running: false })
 
@@ -470,11 +490,36 @@ function showToast(msg) {
   }, 2600)
 }
 
+async function onLoggedIn(user) {
+  currentUser.value = user
+  setPrivateToken('')
+  unlocked.value = false
+  activeLib.value = 'all'
+  await refreshAll()
+  try {
+    const h = await apiFetch('/api/health')
+    scanStatus.value = h.scan || { running: false }
+    if (scanStatus.value.running) pollScanStatus()
+  } catch {}
+}
+
+async function logout() {
+  try {
+    await apiFetch('/api/auth/logout', { method: 'POST', skipAuthRedirect: true })
+  } catch {}
+  setPrivateToken('')
+  unlocked.value = false
+  currentUser.value = null
+  detailItem.value = null
+  playerState.value = null
+  modalMode.value = ''
+}
+
 async function loadLibraries() {
   const res = await apiFetch('/api/libraries')
   unlocked.value = Boolean(res.unlocked)
   libraries.value = res.libraries || []
-  if (!unlocked.value && ['fc2', 'jaav', 'private', 'comics'].includes(activeLib.value)) {
+  if (!unlocked.value && ['fc2', 'jaav', 'private'].includes(activeLib.value)) {
     activeLib.value = 'all'
   }
 }
@@ -552,17 +597,12 @@ function goComicPage(nextPage) {
   const clamped = Math.min(Math.max(1, nextPage), comicTotalPages.value)
   if (clamped === comicPage.value) return
   comicPage.value = clamped
-  loadComics().then(() => {
-    window.scrollTo({ top: 0, behavior: 'smooth' })
-  })
+  loadComics().then(() => window.scrollTo({ top: 0, behavior: 'smooth' }))
 }
 
 function openComicCard(c) {
-  if (c.is_collection) {
-    chapterComic.value = c
-  } else {
-    activeComic.value = { comic: c, chapter: null, chapters: [] }
-  }
+  if (c.is_collection) chapterComic.value = c
+  else activeComic.value = { comic: c, chapter: null, chapters: [] }
 }
 
 function onSelectComicChapter(payload) {
@@ -583,13 +623,9 @@ function onComicReaderClose() {
 function selectComicBucketType(nextType) {
   comicBucketType.value = nextType
   comicPage.value = 1
-  if (nextType === 'day') {
-    comicBucketKey.value = comicBuckets.value.days[0]?.key || ''
-  } else if (nextType === 'year') {
-    comicBucketKey.value = comicBuckets.value.years[0]?.key || ''
-  } else {
-    comicBucketKey.value = ''
-  }
+  if (nextType === 'day') comicBucketKey.value = comicBuckets.value.days[0]?.key || ''
+  else if (nextType === 'year') comicBucketKey.value = comicBuckets.value.years[0]?.key || ''
+  else comicBucketKey.value = ''
   loadComics()
 }
 
@@ -629,10 +665,7 @@ async function saveComicOrder() {
       payload.bucket_type = comicBucketType.value
       payload.bucket_key = comicBucketKey.value
     }
-    await apiFetch('/api/comics/order', {
-      method: 'PUT',
-      body: JSON.stringify(payload),
-    })
+    await apiFetch('/api/comics/order', { method: 'PUT', body: JSON.stringify(payload) })
     comicOrderOpen.value = false
     comicSort.value = 'rank'
     await loadComicBuckets()
@@ -652,6 +685,21 @@ async function loadContinue() {
   } catch {
     continueList.value = []
   }
+}
+
+async function loadAnimeContinue() {
+  try {
+    const res = await apiFetch('/api/anime/continue?limit=8')
+    animeContinueList.value = res.items || []
+  } catch {
+    animeContinueList.value = []
+  }
+}
+
+function openAnimeFromContinue(subjectId) {
+  activeLib.value = 'anime'
+  pendingAnimeSubjectId.value = subjectId
+  loadItems()
 }
 
 async function loadItems() {
@@ -682,21 +730,28 @@ function debouncedLoadItems() {
     if (activeLib.value === 'comics') {
       comicPage.value = 1
       loadComics()
-    } else if (activeLib.value !== 'livetv') loadItems()
-  }, 240)
+    } else if (activeLib.value === 'anime') {
+      animeSearchQuery.value = searchQuery.value
+      loadItems()
+    } else {
+      loadItems()
+    }
+  }, 260)
 }
 
 async function refreshAll() {
   await loadLibraries()
   await loadComicBuckets()
-  await Promise.all([loadContinue(), loadItems(), loadComics()])
+  await Promise.all([loadContinue(), loadAnimeContinue(), loadItems(), loadComics()])
 }
 
 function selectLib(key) {
   activeLib.value = key
   if (key === 'comics') {
     loadComicBuckets().then(() => loadComics())
-  } else if (key !== 'livetv') loadItems()
+  } else {
+    loadItems()
+  }
 }
 
 function toggleSort() {
@@ -796,13 +851,26 @@ function pollScanStatus() {
 }
 
 onMounted(async () => {
-  await refreshAll()
+  setAuthExpiredHandler(() => {
+    currentUser.value = null
+    setPrivateToken('')
+    unlocked.value = false
+  })
   try {
-    const h = await apiFetch('/api/health')
-    scanStatus.value = h.scan || { running: false }
-    if (scanStatus.value.running) pollScanStatus()
+    const me = await apiFetch('/api/auth/me', { skipAuthRedirect: true })
+    currentUser.value = me.user
   } catch {
-    // ignore
+    currentUser.value = null
+  } finally {
+    authChecking.value = false
+  }
+  if (currentUser.value) {
+    await refreshAll()
+    try {
+      const h = await apiFetch('/api/health')
+      scanStatus.value = h.scan || { running: false }
+      if (scanStatus.value.running) pollScanStatus()
+    } catch {}
   }
 })
 </script>

@@ -20,7 +20,12 @@ THUMBS_DIR = DATA_DIR / "thumbs"
 COVERS_DIR = DATA_DIR / "covers"
 COMIC_COVERS_DIR = DATA_DIR / "comic_covers"
 SUBS_CACHE_DIR = DATA_DIR / "subs_cache"
-LIVE_M3U_PATH = DATA_DIR / "live.m3u"
+
+# Online Anime (AnimeFlow-compatible) settings
+ANIME_CACHE_DIR = Path(os.getenv("CINEMA_ANIME_CACHE_DIR", "/data/vamos-cinema/AnimeFlow"))
+ANIME_COVERS_DIR = DATA_DIR / "anime_covers"
+CLASH_PROXY_URL = os.getenv("CINEMA_CLASH_PROXY", "http://127.0.0.1:7890")
+ANIME_AUTO_CACHE_INTERVAL_SEC = int(os.getenv("CINEMA_ANIME_AUTO_CACHE_SEC", "7200"))
 
 # Comic library directories: (path, label, is_private)
 COMIC_ROOTS: list[tuple[Path, str, bool]] = [
@@ -31,6 +36,8 @@ COMIC_ARCHIVE_EXTS = {".zip", ".cbz"}
 COMIC_AUTO_SCAN_INTERVAL_SEC = int(os.getenv("CINEMA_COMIC_AUTO_SCAN_SEC", "3600"))
 
 DEFAULT_PIN = os.getenv("CINEMA_DEFAULT_PIN", "1234")
+ADMIN_INIT_USER = os.getenv("CINEMA_ADMIN_USER", "admin")
+ADMIN_INIT_PASSWORD = os.getenv("CINEMA_ADMIN_PASSWORD", "")
 HOST = os.getenv("CINEMA_HOST", "0.0.0.0")
 PORT = int(os.getenv("CINEMA_PORT", "8095"))
 

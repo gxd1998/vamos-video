@@ -1,0 +1,903 @@
+<template>
+  <div
+    ref="rootEl"
+    class="player-backdrop"
+    @mousemove="wakeControls"
+    @click.self="togglePlay"
+  >
+    <video
+      ref="videoEl"
+      class="video-el"
+      playsinline
+      autoplay
+      @loadedmetadata="onLoadedMetadata"
+      @timeupdate="onTimeUpdate"
+      @play="playing = true"
+      @pause="onPause"
+      @waiting="buffering = true"
+      @playing="buffering = false"
+      @ended="onEnded"
+      @error="onVideoError"
+      @click="togglePlay"
+    ></video>
+
+    <div v-if="(resolving || buffering) && !errorMsg" class="center-spinner">
+      <div class="spinner"></div>
+      <span>{{ statusText }}</span>
+    </div>
+
+    <div v-if="errorMsg" class="center-spinner" style="max-width:440px;text-align:center">
+      <p style="color:#f5b4b4;margin-bottom:12px;line-height:1.5">{{ errorMsg }}</p>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:center">
+        <button class="btn btn-primary" @click="resolveAndPlay({ bypassCache: true })">重新嗅探</button>
+        <button v-if="resolvedInfo && !usingProxy && resolvedInfo.proxy_url" class="btn" @click="switchToProxy">
+          切换服务端代理
+        </button>
+        <button class="btn" @click="drawerOpen = true">切换源 / 线路</button>
+      </div>
+    </div>
+
+    <!-- Top HUD -->
+    <div class="hud-top" :class="{ hidden: !controlsVisible && playing && !drawerOpen }">
+      <div class="hud-top-left">
+        <button class="hud-btn" @click="closePlayer">← 返回</button>
+        <div class="hud-title-wrap">
+          <div class="hud-title">{{ subject.title }}</div>
+          <div class="hud-sub">
+            第 {{ currentEp.ep_label }} 集<span v-if="currentEp.name_cn || currentEp.name"> · {{ currentEp.name_cn || currentEp.name }}</span>
+          </div>
+        </div>
+      </div>
+      <div class="hud-top-right">
+        <span class="mode-badge" :class="modeClass">{{ modeLabel }}</span>
+        <button
+          v-if="playMode !== 'local_cache'"
+          class="hud-btn"
+          :disabled="cachingThis"
+          @click="cacheCurrentEpisode"
+          title="将本集缓存到服务器 /data/vamos-cinema/AnimeFlow"
+        >
+          {{ cachingThis ? '已加入缓存' : '↓ 缓存本集' }}
+        </button>
+        <button class="hud-btn" @click="drawerOpen = !drawerOpen">
+          {{ drawerOpen ? '收起选集' : '选集 / 换源' }}
+        </button>
+      </div>
+    </div>
+
+    <!-- Side Drawer: Episodes + Sources + Lines -->
+    <aside v-if="drawerOpen" class="anime-drawer" @click.stop>
+      <div class="drawer-head">
+        <span>选集与播放源</span>
+        <button class="hud-btn" @click="drawerOpen = false">✕</button>
+      </div>
+
+      <div class="drawer-section" v-if="matchedSources.length">
+        <div class="drawer-label">播放源 ({{ matchedSources.length }})</div>
+        <div class="pill-wrap">
+          <button
+            v-for="s in matchedSources"
+            :key="s.source_key"
+            class="pill-btn"
+            :class="{ active: activeSourceKey === s.source_key }"
+            @click="selectSource(s.source_key)"
+          >
+            {{ s.source_name }}
+          </button>
+        </div>
+      </div>
+
+      <div class="drawer-section" v-if="activeSourceRoads.length">
+        <div class="drawer-label">线路</div>
+        <div class="pill-wrap">
+          <button
+            v-for="(rd, rIdx) in activeSourceRoads"
+            :key="rIdx"
+            class="pill-btn"
+            :class="{ active: activeRoadIdx === rIdx }"
+            @click="selectRoad(rIdx)"
+          >
+            {{ rd.name }} ({{ rd.episodes.length }})
+          </button>
+        </div>
+      </div>
+
+      <div class="drawer-section" v-if="playMode !== 'local_cache'">
+        <div style="display:flex;gap:6px;flex-wrap:wrap">
+          <button class="pill-btn" @click="resolveAndPlay({ bypassCache: true })">↻ 重新嗅探</button>
+          <button
+            v-if="resolvedInfo?.proxy_url && !usingProxy"
+            class="pill-btn"
+            @click="switchToProxy"
+          >
+            改走服务端代理
+          </button>
+        </div>
+      </div>
+
+      <div class="drawer-section" style="flex:1;min-height:0;display:flex;flex-direction:column">
+        <div class="drawer-label">选集 ({{ episodes.length }})</div>
+        <div class="ep-drawer-grid">
+          <button
+            v-for="(ep, idx) in episodes"
+            :key="ep.sort"
+            class="ep-cell"
+            :class="{
+              active: idx === currentEpIdx,
+              cached: ep.cache && ep.cache.ready,
+              done: ep.progress && ep.progress.completed,
+            }"
+            @click="switchEpisode(idx)"
+          >
+            <span>{{ ep.ep_label }}</span>
+            <small v-if="ep.cache && ep.cache.ready" class="local-dot">本地</small>
+          </button>
+        </div>
+      </div>
+    </aside>
+
+    <!-- Bottom HUD -->
+    <div class="hud-bottom" :class="{ hidden: !controlsVisible && playing && !drawerOpen }">
+      <div class="seek-row">
+        <span class="time-txt">{{ formatTime(currentTime) }}</span>
+        <div class="seek-track" ref="seekTrackEl" @click="onSeekClick">
+          <div class="seek-fill" :style="{ width: progressPct + '%' }">
+            <div class="seek-thumb"></div>
+          </div>
+        </div>
+        <span class="time-txt">{{ formatTime(totalDuration) }}</span>
+      </div>
+
+      <div class="ctrl-row">
+        <div class="ctrl-left">
+          <button class="hud-btn primary" @click="togglePlay">{{ playing ? '❚❚ 暂停' : '▶ 播放' }}</button>
+          <button class="hud-btn" @click="seekBy(-10)">-10s</button>
+          <button class="hud-btn" @click="seekBy(10)">+10s</button>
+          <button v-if="currentEpIdx > 0" class="hud-btn" @click="switchEpisode(currentEpIdx - 1)">上一集</button>
+          <button v-if="currentEpIdx < episodes.length - 1" class="hud-btn" @click="switchEpisode(currentEpIdx + 1)">下一集</button>
+        </div>
+
+        <div class="ctrl-right">
+          <div class="vol-wrap">
+            <button class="hud-btn" @click="toggleMute">{{ muted || volume === 0 ? '🔇' : '🔊' }}</button>
+            <input
+              type="range"
+              min="0"
+              max="1"
+              step="0.05"
+              :value="muted ? 0 : volume"
+              @input="onVolumeChange"
+              class="vol-slider"
+            />
+          </div>
+          <select class="hud-select" :value="playbackRate" @change="onRateChange" title="倍速">
+            <option v-for="r in [0.75, 1, 1.25, 1.5, 2]" :key="r" :value="r">{{ r }}x</option>
+          </select>
+          <button class="hud-btn" @click="toggleFullscreen">{{ isFs ? '退出全屏' : '⛶ 全屏' }}</button>
+        </div>
+      </div>
+    </div>
+  </div>
+</template>
+
+<script setup>
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import Hls from 'hls.js'
+import { apiFetch } from '../api'
+import { formatTime } from '../utils'
+
+const props = defineProps({
+  subject: { type: Object, required: true },
+  episodes: { type: Array, required: true },
+  initialEpSort: { type: Number, required: true },
+  probedSources: { type: Array, default: () => [] },
+  initialSourceKey: { type: String, default: '' },
+  initialRoadIdx: { type: Number, default: 0 },
+})
+const emit = defineEmits(['close', 'progress-saved', 'toast', 'cached-enqueued'])
+
+const rootEl = ref(null)
+const videoEl = ref(null)
+const seekTrackEl = ref(null)
+
+const currentEpIdx = ref(
+  Math.max(0, props.episodes.findIndex((e) => Math.abs(e.sort - props.initialEpSort) < 0.01))
+)
+const activeSourceKey = ref(props.initialSourceKey || '')
+const activeRoadIdx = ref(props.initialRoadIdx || 0)
+
+const playing = ref(false)
+const resolving = ref(false)
+const buffering = ref(true)
+const errorMsg = ref('')
+const statusText = ref('正在解析播放源...')
+const controlsVisible = ref(true)
+const drawerOpen = ref(false)
+const isFs = ref(false)
+const cachingThis = ref(false)
+
+const currentTime = ref(0)
+const totalDuration = ref(0)
+const volume = ref(1)
+const muted = ref(false)
+const playbackRate = ref(1)
+
+const resolvedInfo = ref(null)
+const playMode = ref('') // 'local_cache' | 'direct' | 'proxy'
+const usingProxy = ref(false)
+
+let hlsInstance = null
+let hideTimer = null
+let lastSavedAt = 0
+let pendingResumeSec = 0
+let resolveSerial = 0
+
+const currentEp = computed(() => props.episodes[currentEpIdx.value] || props.episodes[0] || { sort: 1, ep_label: '1' })
+const matchedSources = computed(() => (props.probedSources || []).filter((s) => s.matched && s.roads?.length))
+const activeSourceObj = computed(() => matchedSources.value.find((s) => s.source_key === activeSourceKey.value) || matchedSources.value[0] || null)
+const activeSourceRoads = computed(() => activeSourceObj.value?.roads || [])
+
+const modeLabel = computed(() => {
+  if (playMode.value === 'local_cache') return '本地缓存秒播'
+  if (usingProxy.value) return '服务端代理流'
+  if (playMode.value === 'direct') return '上游直连'
+  return '在线解析'
+})
+const modeClass = computed(() => (playMode.value === 'local_cache' || playMode.value === 'direct' ? 'direct' : 'transcode'))
+const progressPct = computed(() => {
+  if (!totalDuration.value) return 0
+  return Math.min(100, Math.max(0, (currentTime.value / totalDuration.value) * 100))
+})
+
+function matchEpisodeUrl(roadEpisodes, epSort) {
+  if (!roadEpisodes || !roadEpisodes.length) return ''
+  for (const ep of roadEpisodes) {
+    const m = String(ep.name || '').match(/(?:第\s*|ep\s*|e\s*)(\d+(?:\.\d+)?)/i) || String(ep.name || '').match(/(\d+(?:\.\d+)?)/)
+    if (m && Math.abs(parseFloat(m[1]) - epSort) < 0.01) {
+      return ep.url
+    }
+  }
+  const idx = Math.round(epSort) - 1
+  if (idx >= 0 && idx < roadEpisodes.length) return roadEpisodes[idx].url
+  return roadEpisodes[0]?.url || ''
+}
+
+function getCurrentEpisodeSourceUrl() {
+  const roads = activeSourceRoads.value
+  if (!roads.length) return ''
+  const road = roads[activeRoadIdx.value] || roads[0]
+  return matchEpisodeUrl(road.episodes, currentEp.value.sort)
+}
+
+function destroyHls() {
+  if (hlsInstance) {
+    try {
+      hlsInstance.destroy()
+    } catch {}
+    hlsInstance = null
+  }
+  if (videoEl.value) {
+    videoEl.value.removeAttribute('src')
+    videoEl.value.load()
+  }
+}
+
+function attachMediaUrl(url, isHls, allowFallbackToProxy) {
+  destroyHls()
+  const v = videoEl.value
+  if (!v || !url) return
+  buffering.value = true
+  errorMsg.value = ''
+
+  if (isHls) {
+    if (Hls.isSupported()) {
+      const hls = new Hls({
+        enableWorker: true,
+        lowLatencyMode: false,
+        maxBufferLength: 30,
+      })
+      hlsInstance = hls
+      hls.loadSource(url)
+      hls.attachMedia(v)
+      hls.on(Hls.Events.MANIFEST_PARSED, () => {
+        v.playbackRate = playbackRate.value
+        v.play().catch(() => {})
+      })
+      hls.on(Hls.Events.ERROR, (_evt, data) => {
+        if (!data.fatal) return
+        if (allowFallbackToProxy && resolvedInfo.value?.proxy_url && !usingProxy.value) {
+          usingProxy.value = true
+          playMode.value = 'proxy'
+          statusText.value = '直连受限，自动切至服务端代理...'
+          attachMediaUrl(resolvedInfo.value.proxy_url, true, false)
+          return
+        }
+        buffering.value = false
+        errorMsg.value = `流播放出错 (${data.details || data.type})，可尝试切换线路或重新嗅探`
+      })
+    } else if (v.canPlayType('application/vnd.apple.mpegurl')) {
+      v.src = url
+      v.play().catch(() => {})
+    } else {
+      errorMsg.value = '当前浏览器不支持 HLS 播放'
+    }
+  } else {
+    v.src = url
+    v.play().catch(() => {})
+  }
+}
+
+async function resolveAndPlay(opts = {}) {
+  const serial = ++resolveSerial
+  const ep = currentEp.value
+  destroyHls()
+  errorMsg.value = ''
+  resolving.value = true
+  buffering.value = true
+  cachingThis.value = false
+  currentTime.value = 0
+  totalDuration.value = 0
+  resolvedInfo.value = null
+
+  const prog = ep.progress || {}
+  pendingResumeSec = !prog.completed && prog.position_sec > 5 ? Number(prog.position_sec) : 0
+
+  // Ensure an active source is selected
+  if (!activeSourceKey.value && matchedSources.value.length) {
+    activeSourceKey.value = matchedSources.value[0].source_key
+    activeRoadIdx.value = 0
+  }
+
+  // Build candidate list: start with active source, then fallback to other matched sources automatically
+  const epUrl = getCurrentEpisodeSourceUrl()
+  statusText.value = ep.cache?.ready ? '正在加载本地缓存...' : '正在嗅探视频流（首次解析约 2~6 秒）...'
+
+  try {
+    const res = await apiFetch('/api/anime/resolve', {
+      method: 'POST',
+      body: JSON.stringify({
+        subject_id: props.subject.subject_id,
+        ep_sort: ep.sort,
+        source_key: activeSourceKey.value,
+        episode_url: epUrl,
+        force_online: Boolean(opts.forceOnline),
+        bypass_cache: Boolean(opts.bypassCache),
+      }),
+    })
+    if (serial !== resolveSerial) return
+    resolvedInfo.value = res
+    resolving.value = false
+
+    if (res.mode === 'local_cache') {
+      playMode.value = 'local_cache'
+      usingProxy.value = false
+      statusText.value = '缓冲本地缓存...'
+      attachMediaUrl(res.direct_url, false, false)
+      return
+    }
+
+    const preferProxy = Boolean(res.prefer_proxy || !res.direct_url)
+    usingProxy.value = preferProxy
+    playMode.value = preferProxy ? 'proxy' : 'direct'
+    statusText.value = preferProxy ? '通过服务端代理缓冲中...' : '连接上游播放中...'
+    const playUrl = preferProxy ? res.proxy_url : res.direct_url
+    attachMediaUrl(playUrl, Boolean(res.is_hls), !preferProxy)
+  } catch (e) {
+    if (serial !== resolveSerial) return
+    resolving.value = false
+    buffering.value = false
+    errorMsg.value = e.message || '播放源解析失败，请点击右上角「选集 / 换源」切换其他源'
+  }
+}
+
+function switchToProxy() {
+  if (!resolvedInfo.value?.proxy_url) return
+  usingProxy.value = true
+  playMode.value = 'proxy'
+  attachMediaUrl(resolvedInfo.value.proxy_url, Boolean(resolvedInfo.value.is_hls), false)
+}
+
+function selectSource(skey) {
+  if (activeSourceKey.value === skey) return
+  activeSourceKey.value = skey
+  activeRoadIdx.value = 0
+  resolveAndPlay({ forceOnline: true })
+}
+
+function selectRoad(idx) {
+  activeRoadIdx.value = idx
+  resolveAndPlay({ forceOnline: true })
+}
+
+function switchEpisode(idx) {
+  if (idx < 0 || idx >= props.episodes.length) return
+  saveProgress(true)
+  currentEpIdx.value = idx
+  resolveAndPlay()
+}
+
+async function cacheCurrentEpisode() {
+  cachingThis.value = true
+  const ep = currentEp.value
+  try {
+    await apiFetch('/api/anime/cache/enqueue', {
+      method: 'POST',
+      body: JSON.stringify({
+        subject_id: props.subject.subject_id,
+        subject_title: props.subject.title,
+        source_key: activeSourceKey.value,
+        episodes: [
+          {
+            ep_sort: ep.sort,
+            ep_title: ep.name_cn || ep.name || `第${ep.ep_label}集`,
+            episode_url: getCurrentEpisodeSourceUrl(),
+          },
+        ],
+      }),
+    })
+    emit('toast', `第 ${ep.ep_label} 集已加入服务器缓存队列`)
+    emit('cached-enqueued')
+  } catch (e) {
+    cachingThis.value = false
+    emit('toast', e.message)
+  }
+}
+
+function onLoadedMetadata() {
+  const v = videoEl.value
+  if (!v) return
+  if (Number.isFinite(v.duration) && v.duration > 0) {
+    totalDuration.value = v.duration
+  }
+  v.playbackRate = playbackRate.value
+  if (pendingResumeSec > 5 && (!totalDuration.value || pendingResumeSec < totalDuration.value - 15)) {
+    v.currentTime = pendingResumeSec
+  }
+  pendingResumeSec = 0
+}
+
+function onTimeUpdate() {
+  const v = videoEl.value
+  if (!v) return
+  currentTime.value = v.currentTime || 0
+  if (Number.isFinite(v.duration) && v.duration > 0) {
+    totalDuration.value = v.duration
+  }
+  const now = Date.now()
+  if (now - lastSavedAt > 10000 && currentTime.value > 5) {
+    lastSavedAt = now
+    saveProgress(false)
+  }
+}
+
+function onPause() {
+  playing.value = false
+  saveProgress(true)
+}
+
+function onEnded() {
+  playing.value = false
+  saveProgress(true)
+  if (currentEpIdx.value < props.episodes.length - 1) {
+    switchEpisode(currentEpIdx.value + 1)
+  }
+}
+
+function onVideoError() {
+  if (resolvedInfo.value?.proxy_url && !usingProxy.value && playMode.value !== 'local_cache') {
+    switchToProxy()
+    return
+  }
+  buffering.value = false
+  if (!errorMsg.value) {
+    errorMsg.value = '视频加载失败，请切换播放源或改走服务端代理'
+  }
+}
+
+async function saveProgress(force) {
+  if (!force && currentTime.value < 5) return
+  if (currentTime.value < 2) return
+  const ep = currentEp.value
+  const roadName = activeSourceRoads.value[activeRoadIdx.value]?.name || ''
+  try {
+    await apiFetch('/api/anime/progress', {
+      method: 'POST',
+      body: JSON.stringify({
+        subject_id: props.subject.subject_id,
+        ep_sort: ep.sort,
+        ep_id: ep.ep_id || 0,
+        ep_title: ep.name_cn || ep.name || `第${ep.ep_label}集`,
+        subject_title: props.subject.title,
+        cover_url: props.subject.cover_url || '',
+        position_sec: currentTime.value,
+        duration_sec: totalDuration.value,
+        last_source_key: activeSourceKey.value,
+        last_line_name: roadName,
+      }),
+    })
+    emit('progress-saved')
+  } catch {}
+}
+
+function togglePlay() {
+  const v = videoEl.value
+  if (!v) return
+  if (v.paused) v.play().catch(() => {})
+  else v.pause()
+}
+
+function seekBy(delta) {
+  const v = videoEl.value
+  if (!v) return
+  v.currentTime = Math.max(0, Math.min(totalDuration.value || v.duration || 0, (v.currentTime || 0) + delta))
+}
+
+function onSeekClick(evt) {
+  const track = seekTrackEl.value
+  const v = videoEl.value
+  if (!track || !v || !totalDuration.value) return
+  const rect = track.getBoundingClientRect()
+  const ratio = Math.min(1, Math.max(0, (evt.clientX - rect.left) / rect.width))
+  v.currentTime = ratio * totalDuration.value
+}
+
+function toggleMute() {
+  const v = videoEl.value
+  if (!v) return
+  muted.value = !muted.value
+  v.muted = muted.value
+}
+
+function onVolumeChange(evt) {
+  const v = videoEl.value
+  volume.value = Number(evt.target.value)
+  muted.value = volume.value === 0
+  if (v) {
+    v.volume = volume.value
+    v.muted = muted.value
+  }
+}
+
+function onRateChange(evt) {
+  playbackRate.value = Number(evt.target.value)
+  if (videoEl.value) videoEl.value.playbackRate = playbackRate.value
+}
+
+function toggleFullscreen() {
+  const el = rootEl.value
+  if (!el) return
+  if (document.fullscreenElement) {
+    document.exitFullscreen().catch(() => {})
+  } else {
+    el.requestFullscreen?.().catch(() => {})
+  }
+}
+
+function wakeControls() {
+  controlsVisible.value = true
+  clearTimeout(hideTimer)
+  hideTimer = setTimeout(() => {
+    if (playing.value && !drawerOpen.value) controlsVisible.value = false
+  }, 3000)
+}
+
+function closePlayer() {
+  saveProgress(true)
+  destroyHls()
+  if (document.fullscreenElement) {
+    document.exitFullscreen().catch(() => {})
+  }
+  emit('close')
+}
+
+function onKeyDown(e) {
+  if (['INPUT', 'TEXTAREA', 'SELECT'].includes(e.target?.tagName)) return
+  if (e.code === 'Space') {
+    e.preventDefault()
+    togglePlay()
+  } else if (e.code === 'ArrowRight') {
+    e.preventDefault()
+    seekBy(10)
+  } else if (e.code === 'ArrowLeft') {
+    e.preventDefault()
+    seekBy(-10)
+  } else if (e.code === 'Escape') {
+    if (drawerOpen.value) drawerOpen.value = false
+    else closePlayer()
+  } else if (e.key === 'f' || e.key === 'F') {
+    toggleFullscreen()
+  }
+}
+
+function onFsChange() {
+  isFs.value = Boolean(document.fullscreenElement)
+}
+
+onMounted(() => {
+  window.addEventListener('keydown', onKeyDown)
+  document.addEventListener('fullscreenchange', onFsChange)
+  wakeControls()
+  resolveAndPlay()
+})
+
+onBeforeUnmount(() => {
+  window.removeEventListener('keydown', onKeyDown)
+  document.removeEventListener('fullscreenchange', onFsChange)
+  clearTimeout(hideTimer)
+  destroyHls()
+})
+</script>
+
+<style scoped>
+.player-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 120;
+  background: #000;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  user-select: none;
+}
+.video-el {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  background: #000;
+}
+.center-spinner {
+  position: absolute;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  color: #e5e7eb;
+  font-size: 13px;
+  background: rgba(9, 11, 16, 0.78);
+  padding: 18px 24px;
+  border-radius: 14px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+}
+.spinner {
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+  border: 3px solid rgba(255, 255, 255, 0.16);
+  border-top-color: var(--accent);
+  animation: spin 0.8s linear infinite;
+}
+@keyframes spin {
+  to { transform: rotate(360deg); }
+}
+.hud-top, .hud-bottom {
+  position: absolute;
+  left: 0;
+  right: 0;
+  padding: 16px 22px;
+  transition: opacity 0.25s;
+  z-index: 10;
+}
+.hud-top {
+  top: 0;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  background: linear-gradient(180deg, rgba(0, 0, 0, 0.82), transparent);
+}
+.hud-bottom {
+  bottom: 0;
+  background: linear-gradient(0deg, rgba(0, 0, 0, 0.88), transparent);
+}
+.hidden {
+  opacity: 0;
+  pointer-events: none;
+}
+.hud-top-left, .hud-top-right, .ctrl-left, .ctrl-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.hud-title {
+  font-size: 15px;
+  font-weight: 700;
+}
+.hud-sub {
+  font-size: 12px;
+  color: #cbd5e1;
+}
+.hud-btn {
+  background: rgba(255, 255, 255, 0.12);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  color: #fff;
+  padding: 6px 12px;
+  border-radius: 8px;
+  font-size: 13px;
+  cursor: pointer;
+}
+.hud-btn:hover {
+  background: rgba(255, 255, 255, 0.22);
+}
+.hud-btn.primary {
+  background: var(--accent);
+  color: #090b10;
+  border-color: transparent;
+  font-weight: 700;
+}
+.hud-select {
+  background: rgba(20, 24, 34, 0.88);
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  color: #fff;
+  padding: 6px 10px;
+  border-radius: 8px;
+  font-size: 12px;
+}
+.mode-badge {
+  font-size: 11px;
+  padding: 4px 9px;
+  border-radius: 99px;
+  background: rgba(255, 255, 255, 0.14);
+  color: #fff;
+}
+.mode-badge.direct {
+  background: rgba(86, 194, 136, 0.22);
+  color: #86efac;
+  border: 1px solid rgba(86, 194, 136, 0.4);
+}
+.mode-badge.transcode {
+  background: rgba(229, 169, 60, 0.22);
+  color: #fcd34d;
+  border: 1px solid rgba(229, 169, 60, 0.4);
+}
+.seek-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 10px;
+}
+.time-txt {
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  color: #e5e7eb;
+  min-width: 44px;
+}
+.seek-track {
+  flex: 1;
+  height: 18px;
+  display: flex;
+  align-items: center;
+  cursor: pointer;
+}
+.seek-fill {
+  height: 5px;
+  background: var(--accent);
+  border-radius: 99px;
+  position: relative;
+}
+.seek-track::before {
+  content: '';
+  position: absolute;
+  left: 76px;
+  right: 76px;
+  height: 5px;
+  background: rgba(255, 255, 255, 0.22);
+  border-radius: 99px;
+  pointer-events: none;
+}
+.seek-thumb {
+  position: absolute;
+  right: -6px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 13px;
+  height: 13px;
+  border-radius: 50%;
+  background: #fff;
+}
+.ctrl-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.vol-wrap {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.vol-slider {
+  width: 72px;
+  accent-color: var(--accent);
+}
+.anime-drawer {
+  position: absolute;
+  top: 64px;
+  right: 16px;
+  bottom: 92px;
+  width: min(360px, calc(100vw - 32px));
+  background: rgba(14, 18, 28, 0.94);
+  backdrop-filter: blur(14px);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 14px;
+  padding: 14px;
+  z-index: 25;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  overflow: hidden;
+}
+.drawer-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 14px;
+  font-weight: 700;
+}
+.drawer-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.drawer-label {
+  font-size: 12px;
+  color: var(--muted);
+}
+.pill-wrap {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.pill-btn {
+  background: rgba(255, 255, 255, 0.08);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  color: #e5e7eb;
+  padding: 5px 10px;
+  border-radius: 8px;
+  font-size: 12px;
+  cursor: pointer;
+}
+.pill-btn.active {
+  background: var(--accent);
+  color: #090b10;
+  border-color: transparent;
+  font-weight: 700;
+}
+.ep-drawer-grid {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 6px;
+  overflow-y: auto;
+  padding-right: 4px;
+}
+.ep-cell {
+  background: rgba(255, 255, 255, 0.07);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  color: #fff;
+  padding: 8px 4px;
+  border-radius: 8px;
+  font-size: 12px;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+}
+.ep-cell.active {
+  background: var(--accent);
+  color: #090b10;
+  border-color: transparent;
+  font-weight: 700;
+}
+.ep-cell.done:not(.active) {
+  opacity: 0.55;
+}
+.local-dot {
+  font-size: 10px;
+  color: #86efac;
+}
+.ep-cell.active .local-dot {
+  color: #064e3b;
+}
+</style>

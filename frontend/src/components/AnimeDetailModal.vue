@@ -1,0 +1,664 @@
+<template>
+  <div class="modal-mask" @click.self="$emit('close')">
+    <div class="modal-panel anime-detail-panel">
+      <div v-if="loading" class="empty-state" style="padding:48px 0">加载番剧详情中...</div>
+      <div v-else-if="err" class="empty-state" style="padding:48px 0;color:#f5b4b4">
+        {{ err }}
+        <div style="margin-top:12px"><button class="btn" @click="$emit('close')">关闭</button></div>
+      </div>
+
+      <template v-else-if="detail">
+        <!-- Header -->
+        <div class="detail-top">
+          <div class="detail-poster">
+            <img v-if="detail.cover_url" :src="detail.cover_url" :alt="detail.title" />
+            <div v-else class="poster-placeholder">{{ detail.title }}</div>
+          </div>
+
+          <div class="detail-info">
+            <div class="detail-head-row">
+              <div>
+                <h2>{{ detail.title }}</h2>
+                <div v-if="detail.original_title && detail.original_title !== detail.title" class="orig-title">
+                  {{ detail.original_title }}
+                </div>
+              </div>
+              <button class="btn" @click="$emit('close')">✕</button>
+            </div>
+
+            <div class="meta-pills">
+              <span v-if="detail.score" class="meta-chip gold">★ {{ detail.score }}</span>
+              <span v-if="detail.rank" class="meta-chip">Bangumi #{{ detail.rank }}</span>
+              <span v-if="detail.air_date" class="meta-chip">{{ detail.air_date }}</span>
+              <span v-if="detail.total_episodes" class="meta-chip">共 {{ detail.total_episodes }} 集</span>
+              <span v-for="t in (detail.tags || []).slice(0, 6)" :key="t" class="meta-chip muted">{{ t }}</span>
+            </div>
+
+            <p v-if="detail.summary" class="detail-summary">{{ detail.summary }}</p>
+
+            <div class="action-row">
+              <button class="btn btn-primary" :disabled="!detail.episodes?.length" @click="playResume">
+                ▶ {{ resumeLabel }}
+              </button>
+              <button
+                class="btn"
+                :class="{ 'btn-followed': follow.followed }"
+                :disabled="followBusy"
+                @click="toggleFollow"
+              >
+                {{ follow.followed ? '♥ 已追番' : '♡ 追番' }}
+              </button>
+              <button
+                v-if="follow.followed"
+                class="btn"
+                :class="{ 'btn-autocache': follow.auto_cache }"
+                :disabled="followBusy"
+                @click="toggleAutoCache"
+                title="开启后，服务器每2小时自动检查更新并将新集缓存到 /data/vamos-cinema/AnimeFlow"
+              >
+                {{ follow.auto_cache ? '⚡ 自动缓存：开' : '⚡ 自动缓存：关' }}
+              </button>
+              <button
+                class="btn"
+                :disabled="seasonCaching || !detail.episodes?.length"
+                @click="cacheWholeSeason"
+              >
+                {{ seasonCaching ? '加入中...' : '↓ 缓存全部已播集' }}
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Source Probing Section -->
+        <div class="source-box">
+          <div class="source-box-head">
+            <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+              <strong>可用播放源</strong>
+              <span class="section-sub">
+                {{ probing ? '正在并发探测全部启用的 AnimeFlow 源...' : `匹配成功 ${matchedSources.length} / ${probedSources.length} 个源` }}
+              </span>
+            </div>
+            <div style="display:flex;gap:6px;align-items:center">
+              <input
+                class="input"
+                style="width:170px;padding:5px 10px;font-size:12px"
+                v-model="customKeyword"
+                placeholder="换关键词搜源..."
+                @keyup.enter="probeSources"
+              />
+              <button class="btn" :disabled="probing" @click="probeSources">↻ 重搜源</button>
+            </div>
+          </div>
+
+          <div v-if="matchedSources.length" class="source-pills">
+            <button
+              v-for="s in matchedSources"
+              :key="s.source_key"
+              class="btn"
+              :class="{ 'btn-primary': activeSourceKey === s.source_key }"
+              @click="selectSource(s.source_key)"
+            >
+              {{ s.source_name }}
+              <span style="opacity:0.75;font-size:11px">({{ s.roads?.[0]?.episodes?.length || 0 }}集)</span>
+            </button>
+          </div>
+          <div v-else-if="!probing" class="section-sub" style="padding:6px 0">
+            暂未自动匹配到可用源，可尝试在右侧输入简称（如去掉季数/副标题）重新搜源，或在「设置 → 番剧源管理」同步并启用更多规则。
+          </div>
+
+          <!-- Candidate override + Lines -->
+          <div v-if="activeSource" class="source-sub-row">
+            <div class="line-pills" v-if="activeSource.roads?.length">
+              <span class="section-sub">线路：</span>
+              <button
+                v-for="(rd, idx) in activeSource.roads"
+                :key="idx"
+                class="btn"
+                style="padding:4px 10px;font-size:12px"
+                :class="{ 'btn-primary': activeRoadIdx === idx }"
+                @click="activeRoadIdx = idx"
+              >
+                {{ rd.name }} ({{ rd.episodes.length }})
+              </button>
+            </div>
+            <div v-if="activeSource.candidates?.length > 1" style="display:flex;align-items:center;gap:6px">
+              <span class="section-sub">匹配项：</span>
+              <select
+                class="input"
+                style="padding:4px 8px;font-size:12px;max-width:220px"
+                :value="activeSource.matched_source"
+                @change="switchCandidate($event.target.value)"
+              >
+                <option v-for="c in activeSource.candidates" :key="c.source" :value="c.source">
+                  {{ c.name }}
+                </option>
+              </select>
+            </div>
+          </div>
+        </div>
+
+        <!-- Episodes Grid -->
+        <div class="eps-section">
+          <div class="section-header" style="margin-bottom:10px">
+            <h3 style="font-size:15px">剧集列表 ({{ displayEpisodes.length }})</h3>
+            <span class="section-sub">标绿「本地」表示已缓存在服务器，点播零延迟</span>
+          </div>
+
+          <div class="ep-grid">
+            <div
+              v-for="ep in displayEpisodes"
+              :key="ep.sort"
+              class="ep-card"
+              :class="{
+                cached: ep.cache?.ready,
+                watched: ep.progress?.completed,
+                current: detail.resume_ep_sort === ep.sort && ep.progress?.updated_at > 0,
+              }"
+              @click="openPlayer(ep)"
+            >
+              <div class="ep-card-top">
+                <span class="ep-num">第 {{ ep.ep_label }} 集</span>
+                <div style="display:flex;align-items:center;gap:4px">
+                  <span v-if="ep.cache?.ready" class="ep-tag local">本地</span>
+                  <span v-else-if="ep.cache && ['pending','resolving','downloading'].includes(ep.cache.status)" class="ep-tag busy">
+                    {{ Math.round(ep.cache.progress_pct || 0) }}%
+                  </span>
+                  <button
+                    v-else
+                    class="ep-dl-btn"
+                    title="缓存本集到服务器"
+                    @click.stop="cacheSingleEpisode(ep)"
+                  >
+                    ↓
+                  </button>
+                </div>
+              </div>
+              <div class="ep-name" :title="ep.name_cn || ep.name">
+                {{ ep.name_cn || ep.name || (ep.airdate ? ep.airdate : `EP ${ep.ep_label}`) }}
+              </div>
+              <div v-if="ep.progress?.percent > 0" class="progress-bar" style="position:static;margin-top:6px;border-radius:99px">
+                <div class="progress-bar-fill" :style="{ width: ep.progress.percent + '%' }"></div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </template>
+    </div>
+  </div>
+</template>
+
+<script setup>
+import { computed, onMounted, ref } from 'vue'
+import { apiFetch } from '../api'
+
+const props = defineProps({
+  subjectId: { type: Number, required: true },
+})
+const emit = defineEmits(['close', 'play', 'toast', 'updated'])
+
+const loading = ref(true)
+const err = ref('')
+const detail = ref(null)
+const follow = ref({ followed: false, status: '', auto_cache: false, preferred_source_key: '' })
+const followBusy = ref(false)
+const seasonCaching = ref(false)
+
+const probing = ref(false)
+const probedSources = ref([])
+const activeSourceKey = ref('')
+const activeRoadIdx = ref(0)
+const customKeyword = ref('')
+
+const matchedSources = computed(() => probedSources.value.filter((s) => s.matched && s.roads?.length))
+const activeSource = computed(() => matchedSources.value.find((s) => s.source_key === activeSourceKey.value) || matchedSources.value[0] || null)
+
+const displayEpisodes = computed(() => {
+  if (detail.value?.episodes?.length) return detail.value.episodes
+  // Fallback: if Bangumi has no episode list (e.g. movie/OVA), synthesize from matched source road
+  const rd = activeSource.value?.roads?.[activeRoadIdx.value]
+  if (!rd?.episodes?.length) return []
+  return rd.episodes.map((e, idx) => ({
+    ep_id: 0,
+    sort: idx + 1,
+    ep_label: String(idx + 1),
+    name: e.name,
+    name_cn: e.name,
+    airdate: '',
+    progress: { position_sec: 0, duration_sec: 0, percent: 0, completed: false, updated_at: 0 },
+    cache: null,
+  }))
+})
+
+const resumeLabel = computed(() => {
+  const rs = detail.value?.resume_ep_sort
+  if (!rs) return '开始播放'
+  const ep = displayEpisodes.value.find((e) => Math.abs(e.sort - rs) < 0.01)
+  if (ep?.progress?.updated_at > 0) return `继续第 ${ep.ep_label} 集`
+  return `播放第 ${ep?.ep_label || rs} 集`
+})
+
+async function loadDetail() {
+  loading.value = true
+  err.value = ''
+  try {
+    const res = await apiFetch(`/api/anime/subject/${props.subjectId}`)
+    detail.value = res
+    follow.value = res.follow || { followed: false, status: '', auto_cache: false, preferred_source_key: '' }
+    if (!customKeyword.value) customKeyword.value = res.title_cn || res.title || ''
+  } catch (e) {
+    err.value = e.message || '加载番剧详情失败'
+  } finally {
+    loading.value = false
+  }
+}
+
+async function probeSources() {
+  probing.value = true
+  try {
+    const kw = customKeyword.value.trim()
+    const qs = kw ? `?keyword=${encodeURIComponent(kw)}` : ''
+    const res = await apiFetch(`/api/anime/subject/${props.subjectId}/sources${qs}`)
+    probedSources.value = res.sources || []
+    const matched = matchedSources.value
+    if (matched.length) {
+      const pref = follow.value.preferred_source_key
+      const foundPref = pref && matched.find((s) => s.source_key === pref)
+      activeSourceKey.value = foundPref ? foundPref.source_key : matched[0].source_key
+      activeRoadIdx.value = 0
+    } else {
+      activeSourceKey.value = ''
+    }
+  } catch (e) {
+    emit('toast', e.message)
+  } finally {
+    probing.value = false
+  }
+}
+
+function selectSource(skey) {
+  activeSourceKey.value = skey
+  activeRoadIdx.value = 0
+}
+
+async function switchCandidate(sourceVal) {
+  if (!activeSource.value) return
+  try {
+    const res = await apiFetch(
+      `/api/anime/source-chapters?source_key=${encodeURIComponent(activeSource.value.source_key)}&source_val=${encodeURIComponent(sourceVal)}`
+    )
+    activeSource.value.matched_source = sourceVal
+    activeSource.value.roads = res.roads || []
+    activeRoadIdx.value = 0
+    emit('toast', `已切换匹配项（${activeSource.value.roads.length} 条线路）`)
+  } catch (e) {
+    emit('toast', e.message)
+  }
+}
+
+async function toggleFollow() {
+  if (!detail.value) return
+  followBusy.value = true
+  try {
+    if (follow.value.followed) {
+      await apiFetch(`/api/anime/follows/${props.subjectId}`, { method: 'DELETE' })
+      follow.value.followed = false
+      follow.value.auto_cache = false
+      emit('toast', '已取消追番')
+    } else {
+      await apiFetch('/api/anime/follows', {
+        method: 'POST',
+        body: JSON.stringify({
+          subject_id: props.subjectId,
+          title: detail.value.title,
+          title_cn: detail.value.title_cn || '',
+          cover_url: detail.value.cover_url || '',
+          total_episodes: detail.value.total_episodes || 0,
+          status: 'watching',
+          preferred_source_key: activeSourceKey.value || '',
+        }),
+      })
+      follow.value.followed = true
+      emit('toast', '已加入我的追番')
+    }
+    emit('updated')
+  } catch (e) {
+    emit('toast', e.message)
+  } finally {
+    followBusy.value = false
+  }
+}
+
+async function toggleAutoCache() {
+  if (!detail.value || !follow.value.followed) return
+  followBusy.value = true
+  try {
+    const next = !follow.value.auto_cache
+    await apiFetch('/api/anime/follows', {
+      method: 'POST',
+      body: JSON.stringify({
+        subject_id: props.subjectId,
+        title: detail.value.title,
+        title_cn: detail.value.title_cn || '',
+        cover_url: detail.value.cover_url || '',
+        total_episodes: detail.value.total_episodes || 0,
+        status: follow.value.status || 'watching',
+        auto_cache: next,
+        preferred_source_key: activeSourceKey.value || '',
+      }),
+    })
+    follow.value.auto_cache = next
+    emit('toast', next ? '已开启新集自动缓存' : '已关闭自动缓存')
+    emit('updated')
+  } catch (e) {
+    emit('toast', e.message)
+  } finally {
+    followBusy.value = false
+  }
+}
+
+function matchEpisodeUrl(epSort) {
+  const rd = activeSource.value?.roads?.[activeRoadIdx.value]
+  if (!rd?.episodes?.length) return ''
+  for (const ep of rd.episodes) {
+    const m = String(ep.name || '').match(/(?:第\s*|ep\s*|e\s*)(\d+(?:\.\d+)?)/i) || String(ep.name || '').match(/(\d+(?:\.\d+)?)/)
+    if (m && Math.abs(parseFloat(m[1]) - epSort) < 0.01) return ep.url
+  }
+  const idx = Math.round(epSort) - 1
+  return idx >= 0 && idx < rd.episodes.length ? rd.episodes[idx].url : ''
+}
+
+async function cacheSingleEpisode(ep) {
+  try {
+    await apiFetch('/api/anime/cache/enqueue', {
+      method: 'POST',
+      body: JSON.stringify({
+        subject_id: props.subjectId,
+        subject_title: detail.value.title,
+        source_key: activeSourceKey.value || '',
+        episodes: [
+          {
+            ep_sort: ep.sort,
+            ep_title: ep.name_cn || ep.name || `第${ep.ep_label}集`,
+            episode_url: matchEpisodeUrl(ep.sort),
+          },
+        ],
+      }),
+    })
+    emit('toast', `第 ${ep.ep_label} 集已加入服务器缓存队列`)
+    await loadDetail()
+    emit('updated')
+  } catch (e) {
+    emit('toast', e.message)
+  }
+}
+
+async function cacheWholeSeason() {
+  if (!detail.value) return
+  seasonCaching.value = true
+  const today = new Date().toISOString().slice(0, 10)
+  const epsToCache = displayEpisodes.value
+    .filter((ep) => !ep.cache?.ready && (!ep.airdate || ep.airdate <= today))
+    .map((ep) => ({
+      ep_sort: ep.sort,
+      ep_title: ep.name_cn || ep.name || `第${ep.ep_label}集`,
+      episode_url: matchEpisodeUrl(ep.sort),
+    }))
+  if (!epsToCache.length) {
+    seasonCaching.value = false
+    emit('toast', '所有已播集数均已缓存完毕')
+    return
+  }
+  try {
+    await apiFetch('/api/anime/cache/enqueue', {
+      method: 'POST',
+      body: JSON.stringify({
+        subject_id: props.subjectId,
+        subject_title: detail.value.title,
+        source_key: activeSourceKey.value || '',
+        episodes: epsToCache,
+      }),
+    })
+    emit('toast', `已将 ${epsToCache.length} 集加入服务端缓存队列`)
+    await loadDetail()
+    emit('updated')
+  } catch (e) {
+    emit('toast', e.message)
+  } finally {
+    seasonCaching.value = false
+  }
+}
+
+function playResume() {
+  const rs = detail.value?.resume_ep_sort
+  const ep = displayEpisodes.value.find((e) => Math.abs(e.sort - rs) < 0.01) || displayEpisodes.value[0]
+  if (ep) openPlayer(ep)
+}
+
+function openPlayer(ep) {
+  if (!ep.cache?.ready && !matchedSources.value.length) {
+    emit('toast', probing.value ? '正在探测播放源，请稍候 2 秒...' : '当前没有可用播放源，请先重搜源或检查源配置')
+    return
+  }
+  emit('play', {
+    subject: detail.value,
+    episodes: displayEpisodes.value,
+    initialEpSort: ep.sort,
+    probedSources: probedSources.value,
+    initialSourceKey: activeSourceKey.value,
+    initialRoadIdx: activeRoadIdx.value,
+  })
+}
+
+defineExpose({ reload: loadDetail })
+
+onMounted(async () => {
+  await loadDetail()
+  if (detail.value) {
+    probeSources()
+  }
+})
+</script>
+
+<style scoped>
+.anime-detail-panel {
+  max-width: 960px;
+  width: 95vw;
+  max-height: 90vh;
+  overflow-y: auto;
+  padding: 24px;
+}
+.detail-top {
+  display: flex;
+  gap: 20px;
+  margin-bottom: 20px;
+}
+@media (max-width: 680px) {
+  .detail-top {
+    flex-direction: column;
+  }
+}
+.detail-poster {
+  width: 175px;
+  flex-shrink: 0;
+  aspect-ratio: 3 / 4.2;
+  border-radius: 12px;
+  overflow: hidden;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+}
+.detail-poster img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+.detail-info {
+  flex: 1;
+  min-width: 0;
+}
+.detail-head-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 12px;
+  margin-bottom: 10px;
+}
+.detail-head-row h2 {
+  font-size: 20px;
+  line-height: 1.3;
+}
+.orig-title {
+  font-size: 12px;
+  color: var(--muted);
+  margin-top: 3px;
+}
+.meta-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 12px;
+}
+.meta-chip {
+  font-size: 12px;
+  padding: 3px 9px;
+  border-radius: 99px;
+  background: rgba(255, 255, 255, 0.07);
+  color: #e5e7eb;
+}
+.meta-chip.gold {
+  background: rgba(229, 169, 60, 0.18);
+  color: var(--accent);
+  font-weight: 700;
+}
+.meta-chip.muted {
+  color: var(--muted);
+}
+.detail-summary {
+  font-size: 13px;
+  color: #cbd5e1;
+  line-height: 1.65;
+  margin-bottom: 16px;
+  max-height: 110px;
+  overflow-y: auto;
+}
+.action-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.btn-followed {
+  background: rgba(224, 93, 93, 0.16);
+  color: #fca5a5;
+  border-color: rgba(224, 93, 93, 0.4);
+}
+.btn-autocache {
+  background: rgba(86, 194, 136, 0.18);
+  color: #86efac;
+  border-color: rgba(86, 194, 136, 0.4);
+}
+.source-box {
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 14px;
+  margin-bottom: 20px;
+}
+.source-box-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+.source-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 10px;
+}
+.source-sub-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+}
+.line-pills {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.ep-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+  gap: 10px;
+}
+.ep-card {
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 10px 11px;
+  cursor: pointer;
+  transition: 0.16s;
+}
+.ep-card:hover {
+  border-color: var(--accent);
+  transform: translateY(-1px);
+}
+.ep-card.current {
+  border-color: var(--accent);
+  background: rgba(229, 169, 60, 0.08);
+}
+.ep-card.watched {
+  opacity: 0.72;
+}
+.ep-card-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 4px;
+}
+.ep-num {
+  font-size: 13px;
+  font-weight: 700;
+}
+.ep-name {
+  font-size: 11px;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.ep-tag {
+  font-size: 10px;
+  padding: 1px 6px;
+  border-radius: 99px;
+}
+.ep-tag.local {
+  background: rgba(86, 194, 136, 0.22);
+  color: #86efac;
+}
+.ep-tag.busy {
+  background: rgba(229, 169, 60, 0.22);
+  color: #fcd34d;
+}
+.ep-dl-btn {
+  background: rgba(255, 255, 255, 0.08);
+  border: none;
+  color: #cbd5e1;
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  font-size: 12px;
+  cursor: pointer;
+}
+.ep-dl-btn:hover {
+  background: var(--accent);
+  color: #090b10;
+}
+</style>
