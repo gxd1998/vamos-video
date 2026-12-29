@@ -220,6 +220,17 @@ async def proxy_media_stream(tk: str, request: Request) -> Response:
     if resp is None:
         raise HTTPException(status_code=502, detail=f"上游连接失败: {type(last_exc).__name__}: {last_exc}")
 
+    if resp.status_code == 403 and ("Referer" in req_headers or "Origin" in req_headers):
+        # Some OSS/COS buckets allow empty Referer but reject third-party site Referers
+        await resp.aclose()
+        no_ref_headers = {k: v for k, v in req_headers.items() if k not in ("Referer", "Origin")}
+        client = await _get_stream_client(use_clash)
+        try:
+            req2 = client.build_request(upstream_method, target_url, headers=no_ref_headers)
+            resp = await client.send(req2, stream=True)
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"上游连接失败: {type(exc).__name__}: {exc}")
+
     if resp.status_code >= 400:
         code = resp.status_code
         await resp.aclose()
