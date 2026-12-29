@@ -276,6 +276,7 @@ def init_db() -> None:
                 priority INTEGER NOT NULL DEFAULT 100,
                 use_clash INTEGER NOT NULL DEFAULT 0,
                 force_proxy INTEGER NOT NULL DEFAULT 0,
+                is_private INTEGER NOT NULL DEFAULT 0,
                 updated_at INTEGER NOT NULL DEFAULT 0
             );
 
@@ -347,6 +348,11 @@ def init_db() -> None:
             conn.execute("ALTER TABLE comics ADD COLUMN bucket_key TEXT NOT NULL DEFAULT ''")
         if cols and "chapter_count" not in cols:
             conn.execute("ALTER TABLE comics ADD COLUMN chapter_count INTEGER NOT NULL DEFAULT 1")
+
+        # Safe online migration for anime_sources.is_private
+        as_cols = [r["name"] for r in conn.execute("PRAGMA table_info(anime_sources)").fetchall()]
+        if as_cols and "is_private" not in as_cols:
+            conn.execute("ALTER TABLE anime_sources ADD COLUMN is_private INTEGER NOT NULL DEFAULT 0")
 
         # Safe online migration for single-user -> multi-user progress tables
         _migrate_progress_tables(conn)

@@ -99,25 +99,40 @@ BUILTIN_EXTRA_RULES: dict[str, dict[str, Any]] = {
 }
 
 
+_AT_VAR_RE = re.compile(r"(?<![A-Za-z0-9_])@([A-Za-z_][A-Za-z0-9_]*)")
+_BRACE_VAR_RE = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)\}")
+_EXACT_VAR_RE = re.compile(r"^(?:@([A-Za-z_][A-Za-z0-9_]*)|\{([A-Za-z_][A-Za-z0-9_]*)\})$")
+
+
 def _render_template(text: str, variables: dict[str, Any], encode: bool = False) -> str:
+    """Render both AnimeFlow template syntaxes: @name and {name}."""
     if not text:
         return ""
-    out = str(text)
-    for k, v in variables.items():
-        val = "" if v is None else str(v)
-        if encode:
-            val = quote(val, safe="")
-        out = out.replace("{" + k + "}", val)
-    return out
+
+    def _sub(match: re.Match[str]) -> str:
+        name = match.group(1)
+        if name not in variables:
+            return match.group(0)
+        val = "" if variables[name] is None else str(variables[name])
+        return quote(val, safe="") if encode else val
+
+    out = _AT_VAR_RE.sub(_sub, str(text))
+    return _BRACE_VAR_RE.sub(_sub, out)
 
 
 def _render_value(obj: Any, variables: dict[str, Any]) -> Any:
     if isinstance(obj, str):
+        trimmed = obj.strip()
+        m = _EXACT_VAR_RE.match(trimmed)
+        if m:
+            name = m.group(1) or m.group(2)
+            if name in variables:
+                return variables[name]
         return _render_template(obj, variables, encode=False)
     if isinstance(obj, list):
         return [_render_value(x, variables) for x in obj]
     if isinstance(obj, dict):
-        return {k: _render_value(v, variables) for k, v in obj.items()}
+        return {_render_template(str(k), variables, encode=False): _render_value(v, variables) for k, v in obj.items()}
     return obj
 
 
@@ -190,7 +205,7 @@ async def _http_fetch(
     body_type: str = "none",
     body: Any = None,
     use_clash: bool = False,
-    timeout: float = 14.0,
+    timeout: float = 25.0,
 ) -> str:
     req_headers = {"User-Agent": DEFAULT_UA, "Accept": "*/*"}
     if headers:
@@ -231,15 +246,21 @@ def serialize_source(row: Any) -> dict[str, Any]:
         "priority": int(row["priority"] or 100),
         "use_clash": bool(row["use_clash"]),
         "force_proxy": bool(row["force_proxy"]),
+        "is_private": bool(row["is_private"]) if "is_private" in row.keys() else False,
         "updated_at": int(row["updated_at"] or 0),
     }
 
 
-def list_sources(only_enabled: bool = False) -> list[dict[str, Any]]:
+def list_sources(only_enabled: bool = False, include_private: bool = False) -> list[dict[str, Any]]:
     with db_session() as conn:
-        sql = "SELECT * FROM anime_sources"
+        where = []
         if only_enabled:
-            sql += " WHERE enabled = 1"
+            where.append("enabled = 1")
+        if not include_private:
+            where.append("is_private = 0")
+        sql = "SELECT * FROM anime_sources"
+        if where:
+            sql += " WHERE " + " AND ".join(where)
         sql += " ORDER BY enabled DESC, priority ASC, id ASC"
         rows = conn.execute(sql).fetchall()
     return [serialize_source(r) for r in rows]
@@ -255,6 +276,9 @@ def upsert_source_rule(
     rule: dict[str, Any],
     *,
     force_enabled: Optional[bool] = None,
+    use_clash: Optional[bool] = None,
+    force_proxy: Optional[bool] = None,
+    is_private: Optional[bool] = None,
 ) -> dict[str, Any]:
     skey = re.sub(r"[^a-zA-Z0-9_-]", "", source_key.strip().lower())
     if not skey:
@@ -273,29 +297,34 @@ def upsert_source_rule(
         existing = conn.execute("SELECT * FROM anime_sources WHERE source_key = ?", (skey,)).fetchone()
         if existing:
             en = existing["enabled"] if force_enabled is None else int(force_enabled)
+            uc = existing["use_clash"] if use_clash is None else int(use_clash)
+            fp = existing["force_proxy"] if force_proxy is None else int(force_proxy)
+            priv = existing["is_private"] if is_private is None else int(is_private)
             conn.execute(
                 """
                 UPDATE anime_sources
-                SET name=?, icon_url=?, api_level=?, version=?, rule_json=?, enabled=?, updated_at=?
+                SET name=?, icon_url=?, api_level=?, version=?, rule_json=?,
+                    enabled=?, use_clash=?, force_proxy=?, is_private=?, updated_at=?
                 WHERE source_key=?
                 """,
-                (name, icon_url, api_level, version, rule_str, en, now, skey),
+                (name, icon_url, api_level, version, rule_str, en, uc, fp, priv, now, skey),
             )
         else:
             default_en = int(skey in DEFAULT_ENABLED_PRIORITY) if force_enabled is None else int(force_enabled)
             default_prio = DEFAULT_ENABLED_PRIORITY.get(skey, 100)
-            default_clash = int(skey in DEFAULT_CLASH_KEYS or "梯子" in name)
-            default_proxy = int(skey in DEFAULT_FORCE_PROXY_KEYS or default_clash == 1)
+            default_clash = int(skey in DEFAULT_CLASH_KEYS or "梯子" in name) if use_clash is None else int(use_clash)
+            default_proxy = int(skey in DEFAULT_FORCE_PROXY_KEYS or default_clash == 1) if force_proxy is None else int(force_proxy)
+            default_priv = int(is_private) if is_private is not None else 0
             conn.execute(
                 """
                 INSERT INTO anime_sources(
                     source_key, name, icon_url, api_level, version, rule_json,
-                    enabled, priority, use_clash, force_proxy, updated_at
-                ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    enabled, priority, use_clash, force_proxy, is_private, updated_at
+                ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     skey, name, icon_url, api_level, version, rule_str,
-                    default_en, default_prio, default_clash, default_proxy, now,
+                    default_en, default_prio, default_clash, default_proxy, default_priv, now,
                 ),
             )
         row = conn.execute("SELECT * FROM anime_sources WHERE source_key = ?", (skey,)).fetchone()

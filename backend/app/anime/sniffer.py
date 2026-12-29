@@ -317,12 +317,13 @@ class PlaywrightSniffer:
                 page.goto(episode_url, wait_until="domcontentloaded", timeout=int(timeout_sec * 1000))
             )
 
-            # Poll DOM across all frames for <video>/<source> as fallback
+            # Poll DOM across all frames for <video>/<source> as fallback (first check quickly at 0.25s)
             async def _poll_dom() -> None:
-                for _ in range(int(timeout_sec)):
+                delays = [0.25, 0.5] + [1.0] * int(timeout_sec)
+                for delay in delays:
                     if found_fut.done():
                         return
-                    await asyncio.sleep(1.0)
+                    await asyncio.sleep(delay)
                     if found_fut.done():
                         return
                     try:

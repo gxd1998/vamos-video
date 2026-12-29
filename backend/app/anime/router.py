@@ -6,14 +6,14 @@ import time
 from pathlib import Path
 from typing import Any, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from fastapi.responses import FileResponse, Response, StreamingResponse
 from pydantic import BaseModel
 
 from ..config import ANIME_CACHE_DIR
 from ..db import db_session
 from ..media_utils import guess_video_mime, iter_file_range
-from ..security import SESSION_COOKIE_NAME, get_user_by_session_token
+from ..security import SESSION_COOKIE_NAME, get_user_by_session_token, is_private_unlocked
 from . import bangumi, proxy, rules
 from .downloader import cache_manager, get_cache_disk_stats, get_cached_task_for_episode, list_cache_tasks
 from .sniffer import sniffer
@@ -41,6 +41,12 @@ def require_admin(user: dict[str, Any] = Depends(get_current_user)) -> dict[str,
     if not user.get("is_admin"):
         raise HTTPException(status_code=403, detail="仅管理员可执行此操作")
     return user
+
+
+def _is_priv_unlocked(user: dict[str, Any], x_private_token: Optional[str], pt: Optional[str]) -> bool:
+    if not user.get("can_access_private"):
+        return False
+    return is_private_unlocked(x_private_token or pt)
 
 
 # ---------- Bangumi Metadata & Image Proxy ----------
@@ -429,16 +435,25 @@ class UpdateSourceBody(BaseModel):
     priority: Optional[int] = None
     use_clash: Optional[bool] = None
     force_proxy: Optional[bool] = None
+    is_private: Optional[bool] = None
 
 
 class ImportSourceBody(BaseModel):
     source_key: str = ""
     rule_json: str
+    use_clash: Optional[bool] = None
+    force_proxy: Optional[bool] = None
+    is_private: Optional[bool] = None
 
 
 @router.get("/sources")
-def api_list_sources(user: dict[str, Any] = Depends(get_current_user)):
-    return {"sources": rules.list_sources(only_enabled=False)}
+def api_list_sources(
+    x_private_token: Optional[str] = Header(default=None),
+    pt: Optional[str] = Query(default=None),
+    user: dict[str, Any] = Depends(get_current_user),
+):
+    include_priv = bool(user.get("is_admin")) or _is_priv_unlocked(user, x_private_token, pt)
+    return {"sources": rules.list_sources(only_enabled=False, include_private=include_priv)}
 
 
 @router.post("/sources/sync")
@@ -447,7 +462,7 @@ async def api_sync_sources(user: dict[str, Any] = Depends(require_admin)):
         res = await rules.sync_official_rules()
     except Exception as exc:
         raise HTTPException(status_code=502, detail=str(exc))
-    return {"ok": True, **res, "sources": rules.list_sources(only_enabled=False)}
+    return {"ok": True, **res, "sources": rules.list_sources(only_enabled=False, include_private=True)}
 
 
 @router.post("/sources/import")
@@ -457,7 +472,14 @@ def api_import_source(body: ImportSourceBody, user: dict[str, Any] = Depends(req
         if not isinstance(rule_obj, dict):
             raise ValueError("规则 JSON 必须是一个对象")
         skey = body.source_key.strip() or re.sub(r"[^a-zA-Z0-9_-]", "", (rule_obj.get("name") or "custom")) or f"custom_{int(time.time())}"
-        item = rules.upsert_source_rule(skey, rule_obj, force_enabled=True)
+        item = rules.upsert_source_rule(
+            skey,
+            rule_obj,
+            force_enabled=True,
+            use_clash=body.use_clash,
+            force_proxy=body.force_proxy,
+            is_private=body.is_private,
+        )
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"导入规则失败: {exc}")
     return {"ok": True, "source": item}
@@ -476,10 +498,11 @@ def api_update_source(
     prio = int(body.priority) if body.priority is not None else int(row["priority"])
     clash = int(body.use_clash) if body.use_clash is not None else int(row["use_clash"])
     fproxy = int(body.force_proxy) if body.force_proxy is not None else int(row["force_proxy"])
+    priv = int(body.is_private) if body.is_private is not None else int(row["is_private"])
     with db_session() as conn:
         conn.execute(
-            "UPDATE anime_sources SET enabled=?, priority=?, use_clash=?, force_proxy=?, updated_at=? WHERE source_key=?",
-            (en, prio, clash, fproxy, int(time.time()), source_key),
+            "UPDATE anime_sources SET enabled=?, priority=?, use_clash=?, force_proxy=?, is_private=?, updated_at=? WHERE source_key=?",
+            (en, prio, clash, fproxy, priv, int(time.time()), source_key),
         )
         updated = conn.execute("SELECT * FROM anime_sources WHERE source_key = ?", (source_key,)).fetchone()
     return {"ok": True, "source": rules.serialize_source(updated)}
@@ -498,19 +521,22 @@ def api_delete_source(source_key: str, user: dict[str, Any] = Depends(require_ad
 async def api_source_direct_search(
     q: str = Query(..., min_length=1),
     source_key: str = Query(default=""),
+    x_private_token: Optional[str] = Header(default=None),
+    pt: Optional[str] = Query(default=None),
     user: dict[str, Any] = Depends(get_current_user),
 ):
-    enabled = rules.list_sources(only_enabled=True)
+    unlocked = _is_priv_unlocked(user, x_private_token, pt)
+    enabled = rules.list_sources(only_enabled=True, include_private=unlocked)
     if source_key:
         enabled = [s for s in enabled if s["source_key"] == source_key]
 
     async def _query_one(src: dict[str, Any]) -> dict[str, Any]:
         row = rules.get_source_row(src["source_key"])
         try:
-            res = await asyncio.wait_for(rules.search_source(row, q), timeout=12.0)
-            return {"source_key": src["source_key"], "source_name": src["name"], "items": res, "error": ""}
+            res = await asyncio.wait_for(rules.search_source(row, q), timeout=25.0)
+            return {"source_key": src["source_key"], "source_name": src["name"], "is_private": src["is_private"], "items": res, "error": ""}
         except Exception as exc:
-            return {"source_key": src["source_key"], "source_name": src["name"], "items": [], "error": str(exc)[:120]}
+            return {"source_key": src["source_key"], "source_name": src["name"], "is_private": src["is_private"], "items": [], "error": str(exc)[:120]}
 
     results = await asyncio.gather(*[_query_one(s) for s in enabled])
     return {"results": results}
@@ -520,13 +546,17 @@ async def api_source_direct_search(
 async def api_source_chapters(
     source_key: str = Query(...),
     source_val: str = Query(...),
+    x_private_token: Optional[str] = Header(default=None),
+    pt: Optional[str] = Query(default=None),
     user: dict[str, Any] = Depends(get_current_user),
 ):
     row = rules.get_source_row(source_key)
     if not row:
         raise HTTPException(status_code=404, detail="数据源不存在")
+    if row["is_private"] and not _is_priv_unlocked(user, x_private_token, pt):
+        raise HTTPException(status_code=403, detail="私密片库未解锁")
     try:
-        roads = await asyncio.wait_for(rules.fetch_chapters(row, source_val), timeout=15.0)
+        roads = await asyncio.wait_for(rules.fetch_chapters(row, source_val), timeout=20.0)
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"获取剧集列表失败: {exc}")
     return {"source_key": source_key, "source_name": row["name"], "roads": roads}
@@ -536,6 +566,8 @@ async def api_source_chapters(
 async def api_subject_match_sources(
     subject_id: int,
     keyword: str = Query(default=""),
+    x_private_token: Optional[str] = Header(default=None),
+    pt: Optional[str] = Query(default=None),
     user: dict[str, Any] = Depends(get_current_user),
 ):
     detail = await bangumi.get_subject_detail(subject_id)
@@ -544,21 +576,21 @@ async def api_subject_match_sources(
     titles = list(dict.fromkeys(titles))
     primary_kw = titles[0] if titles else ""
 
-    enabled = rules.list_sources(only_enabled=True)
+    unlocked = _is_priv_unlocked(user, x_private_token, pt)
+    enabled = rules.list_sources(only_enabled=True, include_private=unlocked)
     if not enabled:
-        # Auto-sync official rules once if database has no sources yet
         try:
             await rules.sync_official_rules()
-            enabled = rules.list_sources(only_enabled=True)
+            enabled = rules.list_sources(only_enabled=True, include_private=unlocked)
         except Exception as exc:
             logger.warning("Auto-sync on empty sources failed: %s", exc)
 
     async def _probe_source(src: dict[str, Any]) -> dict[str, Any]:
         row = rules.get_source_row(src["source_key"])
         try:
-            search_items = await asyncio.wait_for(rules.search_source(row, primary_kw), timeout=12.0)
+            search_items = await asyncio.wait_for(rules.search_source(row, primary_kw), timeout=22.0)
             if not search_items and len(titles) > 1:
-                search_items = await asyncio.wait_for(rules.search_source(row, titles[1]), timeout=12.0)
+                search_items = await asyncio.wait_for(rules.search_source(row, titles[1]), timeout=22.0)
             best = rules.pick_best_search_match(titles, search_items)
             if not best:
                 return {
@@ -569,7 +601,7 @@ async def api_subject_match_sources(
                     "roads": [],
                     "error": "",
                 }
-            roads = await asyncio.wait_for(rules.fetch_chapters(row, best["source"]), timeout=12.0)
+            roads = await asyncio.wait_for(rules.fetch_chapters(row, best["source"]), timeout=15.0)
             return {
                 "source_key": src["source_key"],
                 "source_name": src["name"],
@@ -607,9 +639,10 @@ class ResolveEpisodeBody(BaseModel):
 @router.post("/resolve")
 async def api_anime_resolve(
     body: ResolveEpisodeBody,
+    x_private_token: Optional[str] = Header(default=None),
+    pt: Optional[str] = Query(default=None),
     user: dict[str, Any] = Depends(get_current_user),
 ):
-    # 1. Prefer local cached MP4 if available and not forcing online
     if not body.force_online and body.subject_id is not None and body.ep_sort is not None:
         cached = get_cached_task_for_episode(body.subject_id, body.ep_sort)
         if cached and cached["status"] == "done":
@@ -627,6 +660,8 @@ async def api_anime_resolve(
         raise HTTPException(status_code=400, detail="缺少剧集播放地址，请先选择播放源和线路")
 
     src_row = rules.get_source_row(body.source_key) if body.source_key else None
+    if src_row and src_row["is_private"] and not _is_priv_unlocked(user, x_private_token, pt):
+        raise HTTPException(status_code=403, detail="私密片库未解锁")
     use_clash = bool(src_row["use_clash"]) if src_row else False
     force_proxy = bool(src_row["force_proxy"]) if src_row else False
 
@@ -656,7 +691,7 @@ def api_anime_proxy_playlist(pid: str, tk: str = Query(...)):
     return proxy.serve_captured_playlist(pid, tk)
 
 
-@router.get("/proxy/stream")
+@router.api_route("/proxy/stream", methods=["GET", "HEAD"])
 async def api_anime_proxy_stream(request: Request, tk: str = Query(...)):
     return await proxy.proxy_media_stream(tk, request)
 

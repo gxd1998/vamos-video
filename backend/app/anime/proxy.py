@@ -140,13 +140,14 @@ async def proxy_media_stream(tk: str, request: Request) -> Response:
         req_headers["Range"] = range_hdr
 
     client = httpx.AsyncClient(
-        timeout=httpx.Timeout(connect=12.0, read=60.0, write=15.0, pool=15.0),
+        timeout=httpx.Timeout(connect=15.0, read=120.0, write=15.0, pool=15.0),
         follow_redirects=True,
         verify=False,
         proxy=proxy,
     )
+    upstream_method = "HEAD" if request.method == "HEAD" else "GET"
     try:
-        req = client.build_request("GET", target_url, headers=req_headers)
+        req = client.build_request(upstream_method, target_url, headers=req_headers)
         resp = await client.send(req, stream=True)
     except Exception as exc:
         await client.aclose()
@@ -157,6 +158,17 @@ async def proxy_media_stream(tk: str, request: Request) -> Response:
         await resp.aclose()
         await client.aclose()
         raise HTTPException(status_code=502, detail=f"上游返回 HTTP {code}")
+
+    if request.method == "HEAD":
+        out_h: dict[str, str] = {"Cache-Control": "no-store"}
+        for h in ("content-length", "content-range", "accept-ranges"):
+            if h in resp.headers:
+                out_h[h.title()] = resp.headers[h]
+        mtype = resp.headers.get("content-type") or "video/mp4"
+        sc = resp.status_code
+        await resp.aclose()
+        await client.aclose()
+        return Response(status_code=sc, media_type=mtype, headers=out_h)
 
     final_url = str(resp.url)
     ctype = (resp.headers.get("content-type") or "").lower()

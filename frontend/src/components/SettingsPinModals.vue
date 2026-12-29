@@ -157,6 +157,10 @@
                 <input type="checkbox" :checked="s.force_proxy" @change="updateSourceFlag(s, 'force_proxy', $event.target.checked)" />
                 强制代理
               </label>
+              <label class="chk" title="勾选后仅在解锁私密片库时参与搜源与播放">
+                <input type="checkbox" :checked="s.is_private" @change="updateSourceFlag(s, 'is_private', $event.target.checked)" />
+                🔒 私密源
+              </label>
               <button class="btn btn-danger-soft" style="padding:4px 8px;font-size:11px" @click="removeSource(s.source_key)">删</button>
             </div>
           </div>
