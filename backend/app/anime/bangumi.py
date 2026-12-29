@@ -1,3 +1,4 @@
+import asyncio
 import hashlib
 import json
 import logging
@@ -213,7 +214,7 @@ async def search_subjects(keyword: str, page: int = 1, limit: int = 24) -> dict[
 
 
 async def get_subject_detail(subject_id: int, force_refresh: bool = False) -> dict[str, Any]:
-    cache_key = f"bgm:subject:{subject_id}"
+    cache_key = f"bgm:subject:v2:{subject_id}"
     if not force_refresh:
         cached = _cache_get(cache_key)
         if cached is not None:
@@ -234,37 +235,87 @@ async def get_subject_detail(subject_id: int, force_refresh: bool = False) -> di
                     if isinstance(v, dict) and v.get("v"):
                         aliases.append(str(v["v"]).strip())
 
-    # Fetch main episodes (type=0)
+    # Fetch all main episodes (type=0); page 1 first, then remaining pages via pooled client with retry
+    page_size = 100
+    max_episodes = 5000
+    first_data = await _bgm_request(
+        "GET",
+        "/v0/episodes",
+        params={"subject_id": subject_id, "type": 0, "limit": page_size, "offset": 0},
+    )
+    raw_eps: list[dict[str, Any]] = list(first_data.get("data") or [])
+    total = min(int(first_data.get("total") or len(raw_eps)), max_episodes)
+    partial_failure = False
+
+    if len(raw_eps) >= page_size and total > len(raw_eps):
+        sem = asyncio.Semaphore(3)
+        offsets = list(range(len(raw_eps), total, page_size))
+
+        async def _fetch_page(client: httpx.AsyncClient, off: int) -> Optional[list[dict[str, Any]]]:
+            async with sem:
+                for attempt in range(3):
+                    try:
+                        resp = await client.get(
+                            f"{BGM_API_BASE}/v0/episodes",
+                            params={"subject_id": subject_id, "type": 0, "limit": page_size, "offset": off},
+                        )
+                        if resp.status_code == 200:
+                            return list(resp.json().get("data") or [])
+                        logger.debug("Bangumi ep page offset=%d HTTP %d (try %d)", off, resp.status_code, attempt + 1)
+                    except Exception as exc:
+                        logger.debug("Bangumi ep page offset=%d err (try %d): %s", off, attempt + 1, exc)
+                    await asyncio.sleep(0.4 * (attempt + 1))
+                # Last resort fallback via _bgm_request (tries direct if proxy failed)
+                try:
+                    d = await _bgm_request(
+                        "GET",
+                        "/v0/episodes",
+                        params={"subject_id": subject_id, "type": 0, "limit": page_size, "offset": off},
+                        timeout=12.0,
+                    )
+                    return list(d.get("data") or [])
+                except Exception as exc:
+                    logger.warning("Bangumi episodes offset=%d failed for subject %d: %s", off, subject_id, exc)
+                    return None
+
+        async with httpx.AsyncClient(
+            timeout=10.0,
+            headers=BGM_HEADERS,
+            follow_redirects=True,
+            proxy=CLASH_PROXY_URL or None,
+        ) as ep_client:
+            extra_pages = await asyncio.gather(*(_fetch_page(ep_client, o) for o in offsets))
+
+        for page_batch in extra_pages:
+            if page_batch is None:
+                partial_failure = True
+            else:
+                raw_eps.extend(page_batch)
+
     episodes: list[dict[str, Any]] = []
-    offset = 0
-    while True:
-        ep_data = await _bgm_request(
-            "GET",
-            "/v0/episodes",
-            params={"subject_id": subject_id, "type": 0, "limit": 100, "offset": offset},
+    seen_keys: set[tuple[int, float]] = set()
+    for ep in raw_eps:
+        sort_val = ep.get("ep") or ep.get("sort") or 0
+        try:
+            sort_num = float(sort_val)
+        except (TypeError, ValueError):
+            sort_num = float(len(episodes) + 1)
+        ep_id = int(ep.get("id") or 0)
+        dedup_key = (ep_id, sort_num)
+        if dedup_key in seen_keys:
+            continue
+        seen_keys.add(dedup_key)
+        episodes.append(
+            {
+                "ep_id": ep_id,
+                "sort": sort_num,
+                "ep_label": f"{int(sort_num)}" if sort_num.is_integer() else f"{sort_num:g}",
+                "name": (ep.get("name") or "").strip(),
+                "name_cn": (ep.get("name_cn") or "").strip(),
+                "airdate": (ep.get("airdate") or "").strip(),
+                "duration": (ep.get("duration") or "").strip(),
+            }
         )
-        batch = ep_data.get("data") or []
-        for ep in batch:
-            sort_val = ep.get("ep") or ep.get("sort") or 0
-            try:
-                sort_num = float(sort_val)
-            except (TypeError, ValueError):
-                sort_num = float(len(episodes) + 1)
-            episodes.append(
-                {
-                    "ep_id": int(ep.get("id") or 0),
-                    "sort": sort_num,
-                    "ep_label": f"{int(sort_num)}" if sort_num.is_integer() else f"{sort_num:g}",
-                    "name": (ep.get("name") or "").strip(),
-                    "name_cn": (ep.get("name_cn") or "").strip(),
-                    "airdate": (ep.get("airdate") or "").strip(),
-                    "duration": (ep.get("duration") or "").strip(),
-                }
-            )
-        total = int(ep_data.get("total") or 0)
-        offset += len(batch)
-        if not batch or offset >= total or offset >= 500:
-            break
 
     episodes.sort(key=lambda e: e["sort"])
     tags = [t.get("name") for t in (subj.get("tags") or [])[:12] if isinstance(t, dict) and t.get("name")]
@@ -272,12 +323,12 @@ async def get_subject_detail(subject_id: int, force_refresh: bool = False) -> di
     result = {
         **card,
         "summary": (subj.get("summary") or card["summary"]).strip(),
-        "total_episodes": int(subj.get("total_episodes") or subj.get("eps") or len(episodes)),
+        "total_episodes": max(int(subj.get("total_episodes") or subj.get("eps") or 0), len(episodes)),
         "aliases": list(dict.fromkeys(aliases))[:8],
         "tags": tags,
         "episodes": episodes,
     }
-    _cache_set(cache_key, result, ttl_sec=6 * 3600)
+    _cache_set(cache_key, result, ttl_sec=300 if partial_failure else 6 * 3600)
     return result
 
 

@@ -139,20 +139,51 @@
 
         <!-- Episodes Grid -->
         <div class="eps-section">
-          <div class="section-header" style="margin-bottom:10px">
-            <h3 style="font-size:15px">剧集列表 ({{ displayEpisodes.length }})</h3>
-            <span class="section-sub">标绿「本地」表示已缓存在服务器，点播零延迟</span>
+          <div class="section-header" style="margin-bottom:10px;flex-wrap:wrap;gap:8px">
+            <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+              <h3 style="font-size:15px">剧集列表 ({{ displayEpisodes.length }})</h3>
+              <span class="section-sub">标绿「本地」表示已缓存在服务器，点播零延迟</span>
+            </div>
+            <div v-if="displayEpisodes.length > 1" class="ep-tools">
+              <div v-if="needsPagination" class="ep-jump-wrap">
+                <input
+                  v-model="jumpEpInput"
+                  type="number"
+                  min="1"
+                  class="input ep-jump-input"
+                  placeholder="跳至集数"
+                  @keyup.enter="jumpToEpisode"
+                />
+                <button class="btn ep-tool-btn" @click="jumpToEpisode">定位</button>
+              </div>
+              <button class="btn ep-tool-btn" @click="toggleEpOrder">
+                {{ epDesc ? '↓ 倒序' : '↑ 正序' }}
+              </button>
+            </div>
+          </div>
+
+          <div v-if="needsPagination" class="ep-range-bar">
+            <button
+              v-for="rg in epRanges"
+              :key="rg.page"
+              class="ep-range-pill"
+              :class="{ active: epPage === rg.page }"
+              @click="epPage = rg.page"
+            >
+              {{ rg.label }}
+            </button>
           </div>
 
           <div class="ep-grid">
             <div
-              v-for="ep in displayEpisodes"
+              v-for="ep in pagedEpisodes"
               :key="ep.sort"
               class="ep-card"
               :class="{
                 cached: ep.cache?.ready,
                 watched: ep.progress?.completed,
                 current: detail.resume_ep_sort === ep.sort && ep.progress?.updated_at > 0,
+                highlighted: highlightedEpSort !== null && Math.abs(highlightedEpSort - ep.sort) < 0.01,
               }"
               @click="openPlayer(ep)"
             >
@@ -209,6 +240,13 @@ const activeSourceKey = ref('')
 const activeRoadIdx = ref(0)
 const customKeyword = ref('')
 
+const epDesc = ref(false)
+const epPage = ref(1)
+const initialPageSynced = ref(false)
+const jumpEpInput = ref('')
+const highlightedEpSort = ref(null)
+let highlightTimer = null
+
 const matchedSources = computed(() => probedSources.value.filter((s) => s.matched && s.roads?.length))
 const activeSource = computed(() => matchedSources.value.find((s) => s.source_key === activeSourceKey.value) || matchedSources.value[0] || null)
 
@@ -229,6 +267,81 @@ const displayEpisodes = computed(() => {
   }))
 })
 
+const sortedEpisodes = computed(() => {
+  const list = displayEpisodes.value
+  return epDesc.value ? [...list].reverse() : list
+})
+
+const epPageSize = computed(() => {
+  const n = sortedEpisodes.value.length
+  if (n <= 60) return n || 60
+  if (n <= 300) return 50
+  return 100
+})
+
+const needsPagination = computed(() => sortedEpisodes.value.length > 60)
+
+const epRanges = computed(() => {
+  const list = sortedEpisodes.value
+  const size = epPageSize.value
+  if (!list.length || !needsPagination.value) return []
+  const ranges = []
+  for (let start = 0; start < list.length; start += size) {
+    const end = Math.min(start + size, list.length)
+    const first = list[start]
+    const last = list[end - 1]
+    ranges.push({
+      page: Math.floor(start / size) + 1,
+      label: first === last ? `${first.ep_label}` : `${first.ep_label}-${last.ep_label}`,
+    })
+  }
+  return ranges
+})
+
+const pagedEpisodes = computed(() => {
+  const list = sortedEpisodes.value
+  if (!needsPagination.value) return list
+  const size = epPageSize.value
+  const maxPage = Math.max(1, Math.ceil(list.length / size))
+  const p = Math.min(Math.max(1, epPage.value), maxPage)
+  const start = (p - 1) * size
+  return list.slice(start, start + size)
+})
+
+function syncPageToSort(targetSort) {
+  if (!needsPagination.value || targetSort == null) {
+    epPage.value = 1
+    return
+  }
+  const idx = sortedEpisodes.value.findIndex((e) => Math.abs(e.sort - targetSort) < 0.01)
+  if (idx >= 0) {
+    epPage.value = Math.floor(idx / epPageSize.value) + 1
+  } else {
+    epPage.value = 1
+  }
+}
+
+function toggleEpOrder() {
+  epDesc.value = !epDesc.value
+  epPage.value = 1
+}
+
+function jumpToEpisode() {
+  const target = parseFloat(String(jumpEpInput.value || '').trim())
+  if (!Number.isFinite(target)) return
+  const idx = sortedEpisodes.value.findIndex((e) => Math.abs(e.sort - target) < 0.01)
+  if (idx < 0) {
+    emit('toast', `未找到第 ${target} 集`)
+    return
+  }
+  epPage.value = Math.floor(idx / epPageSize.value) + 1
+  highlightedEpSort.value = sortedEpisodes.value[idx].sort
+  clearTimeout(highlightTimer)
+  highlightTimer = setTimeout(() => {
+    highlightedEpSort.value = null
+  }, 2500)
+}
+
 const resumeLabel = computed(() => {
   const rs = detail.value?.resume_ep_sort
   if (!rs) return '开始播放'
@@ -245,6 +358,10 @@ async function loadDetail() {
     detail.value = res
     follow.value = res.follow || { followed: false, status: '', auto_cache: false, preferred_source_key: '' }
     if (!customKeyword.value) customKeyword.value = res.title_cn || res.title || ''
+    if (!initialPageSynced.value && res.resume_ep_sort) {
+      initialPageSynced.value = true
+      syncPageToSort(res.resume_ep_sort)
+    }
   } catch (e) {
     err.value = e.message || '加载番剧详情失败'
   } finally {
@@ -407,6 +524,15 @@ async function cacheWholeSeason() {
     seasonCaching.value = false
     emit('toast', '所有已播集数均已缓存完毕')
     return
+  }
+  if (epsToCache.length > 30) {
+    const ok = window.confirm(
+      `本番共找到 ${epsToCache.length} 集未缓存的已播剧集，全部加入服务器缓存将占用较多磁盘空间与下载时间，确定继续吗？`
+    )
+    if (!ok) {
+      seasonCaching.value = false
+      return
+    }
   }
   try {
     await apiFetch('/api/anime/cache/enqueue', {
@@ -592,6 +718,52 @@ onMounted(async () => {
   flex-wrap: wrap;
   gap: 6px;
 }
+.ep-tools {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.ep-jump-wrap {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.ep-jump-input {
+  width: 88px;
+  padding: 4px 8px;
+  font-size: 12px;
+}
+.ep-tool-btn {
+  padding: 4px 10px;
+  font-size: 12px;
+}
+.ep-range-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 12px;
+}
+.ep-range-pill {
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid var(--border);
+  color: #cbd5e1;
+  padding: 4px 10px;
+  border-radius: 99px;
+  font-size: 12px;
+  cursor: pointer;
+  transition: 0.15s;
+}
+.ep-range-pill:hover {
+  border-color: var(--accent);
+  color: #fff;
+}
+.ep-range-pill.active {
+  background: var(--accent);
+  border-color: transparent;
+  color: #090b10;
+  font-weight: 700;
+}
 .ep-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
@@ -604,6 +776,10 @@ onMounted(async () => {
   padding: 10px 11px;
   cursor: pointer;
   transition: 0.16s;
+}
+.ep-card.highlighted {
+  border-color: #38bdf8;
+  box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.35);
 }
 .ep-card:hover {
   border-color: var(--accent);

@@ -116,21 +116,38 @@
       </div>
 
       <div class="drawer-section" style="flex:1;min-height:0;display:flex;flex-direction:column">
-        <div class="drawer-label">选集 ({{ episodes.length }})</div>
+        <div class="drawer-ep-head">
+          <span class="drawer-label">选集 ({{ episodes.length }})</span>
+          <button v-if="episodes.length > 1" class="pill-btn" style="padding:2px 8px;font-size:11px" @click="toggleDrawerEpOrder">
+            {{ drawerEpDesc ? '↓ 倒序' : '↑ 正序' }}
+          </button>
+        </div>
+        <div v-if="drawerNeedsPagination" class="drawer-range-bar">
+          <button
+            v-for="rg in drawerEpRanges"
+            :key="rg.page"
+            class="pill-btn"
+            style="padding:3px 7px;font-size:11px"
+            :class="{ active: drawerEpPage === rg.page }"
+            @click="drawerEpPage = rg.page"
+          >
+            {{ rg.label }}
+          </button>
+        </div>
         <div class="ep-drawer-grid">
           <button
-            v-for="(ep, idx) in episodes"
-            :key="ep.sort"
+            v-for="item in drawerPagedEpisodes"
+            :key="item.ep.sort"
             class="ep-cell"
             :class="{
-              active: idx === currentEpIdx,
-              cached: ep.cache && ep.cache.ready,
-              done: ep.progress && ep.progress.completed,
+              active: item.origIdx === currentEpIdx,
+              cached: item.ep.cache && item.ep.cache.ready,
+              done: item.ep.progress && item.ep.progress.completed,
             }"
-            @click="switchEpisode(idx)"
+            @click="switchEpisode(item.origIdx)"
           >
-            <span>{{ ep.ep_label }}</span>
-            <small v-if="ep.cache && ep.cache.ready" class="local-dot">本地</small>
+            <span>{{ item.ep.ep_label }}</span>
+            <small v-if="item.ep.cache && item.ep.cache.ready" class="local-dot">本地</small>
           </button>
         </div>
       </div>
@@ -213,6 +230,8 @@ const errorMsg = ref('')
 const statusText = ref('正在解析播放源...')
 const controlsVisible = ref(true)
 const drawerOpen = ref(false)
+const drawerEpDesc = ref(false)
+const drawerEpPage = ref(1)
 const isFs = ref(false)
 const cachingThis = ref(false)
 
@@ -236,6 +255,56 @@ const currentEp = computed(() => props.episodes[currentEpIdx.value] || props.epi
 const matchedSources = computed(() => (props.probedSources || []).filter((s) => s.matched && s.roads?.length))
 const activeSourceObj = computed(() => matchedSources.value.find((s) => s.source_key === activeSourceKey.value) || matchedSources.value[0] || null)
 const activeSourceRoads = computed(() => activeSourceObj.value?.roads || [])
+
+const drawerOrderedEpisodes = computed(() => {
+  const mapped = (props.episodes || []).map((ep, origIdx) => ({ ep, origIdx }))
+  return drawerEpDesc.value ? mapped.reverse() : mapped
+})
+const drawerPageSize = computed(() => {
+  const n = drawerOrderedEpisodes.value.length
+  if (n <= 60) return n || 60
+  if (n <= 300) return 50
+  return 100
+})
+const drawerNeedsPagination = computed(() => drawerOrderedEpisodes.value.length > 60)
+const drawerEpRanges = computed(() => {
+  const list = drawerOrderedEpisodes.value
+  const size = drawerPageSize.value
+  if (!list.length || !drawerNeedsPagination.value) return []
+  const ranges = []
+  for (let start = 0; start < list.length; start += size) {
+    const end = Math.min(start + size, list.length)
+    const first = list[start].ep
+    const last = list[end - 1].ep
+    ranges.push({
+      page: Math.floor(start / size) + 1,
+      label: first === last ? `${first.ep_label}` : `${first.ep_label}-${last.ep_label}`,
+    })
+  }
+  return ranges
+})
+const drawerPagedEpisodes = computed(() => {
+  const list = drawerOrderedEpisodes.value
+  if (!drawerNeedsPagination.value) return list
+  const size = drawerPageSize.value
+  const maxPage = Math.max(1, Math.ceil(list.length / size))
+  const p = Math.min(Math.max(1, drawerEpPage.value), maxPage)
+  return list.slice((p - 1) * size, p * size)
+})
+
+function syncDrawerPageToCurrent() {
+  if (!drawerNeedsPagination.value) {
+    drawerEpPage.value = 1
+    return
+  }
+  const pos = drawerOrderedEpisodes.value.findIndex((item) => item.origIdx === currentEpIdx.value)
+  drawerEpPage.value = pos >= 0 ? Math.floor(pos / drawerPageSize.value) + 1 : 1
+}
+
+function toggleDrawerEpOrder() {
+  drawerEpDesc.value = !drawerEpDesc.value
+  syncDrawerPageToCurrent()
+}
 
 const modeLabel = computed(() => {
   if (playMode.value === 'local_cache') return '本地缓存秒播'
@@ -413,6 +482,7 @@ function switchEpisode(idx) {
   if (idx < 0 || idx >= props.episodes.length) return
   saveProgress(true)
   currentEpIdx.value = idx
+  syncDrawerPageToCurrent()
   resolveAndPlay()
 }
 
@@ -616,6 +686,7 @@ function onFsChange() {
 onMounted(() => {
   window.addEventListener('keydown', onKeyDown)
   document.addEventListener('fullscreenchange', onFsChange)
+  syncDrawerPageToCurrent()
   wakeControls()
   resolveAndPlay()
 })
@@ -843,6 +914,20 @@ onBeforeUnmount(() => {
 .drawer-label {
   font-size: 12px;
   color: var(--muted);
+}
+.drawer-ep-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+}
+.drawer-range-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  max-height: 76px;
+  overflow-y: auto;
+  padding-right: 2px;
 }
 .pill-wrap {
   display: flex;
