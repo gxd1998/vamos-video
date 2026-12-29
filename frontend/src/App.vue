@@ -12,7 +12,7 @@
     <!-- Top Navbar -->
     <header class="navbar">
       <div class="nav-left">
-        <div class="brand" @click="selectLib('all')">
+        <div class="brand" @click="selectLib('anime')">
           <div class="brand-icon">影</div>
           <span class="brand-name">方隅影院</span>
         </div>
@@ -41,12 +41,28 @@
       </div>
 
       <div class="nav-right">
-        <input
-          class="search-box"
-          v-model="searchQuery"
-          :placeholder="activeLib === 'anime' ? '搜索在线/本地番剧...' : '搜索片名 / 番号 / 番剧...'"
-          @input="debouncedLoadItems"
-        />
+        <div style="position:relative;display:inline-flex;align-items:center">
+          <input
+            class="search-box"
+            type="search"
+            name="cinema_filter_q"
+            autocomplete="new-password"
+            autocapitalize="off"
+            spellcheck="false"
+            :readonly="searchReadonly"
+            v-model="searchQuery"
+            :placeholder="activeLib === 'anime' ? '搜索在线/本地番剧...' : '搜索片名 / 番号 / 番剧...'"
+            @focus="searchReadonly = false"
+            @input="debouncedLoadItems"
+          />
+          <button
+            v-if="searchQuery"
+            type="button"
+            title="清空搜索"
+            @click="clearSearch"
+            style="position:absolute;right:8px;background:none;border:none;color:var(--muted);cursor:pointer;font-size:13px;padding:2px 4px"
+          >✕</button>
+        </div>
         <button v-if="activeLib !== 'anime' && activeLib !== 'comics'" class="btn" @click="toggleSort" title="切换排序">
           {{ sortBy === 'recent' ? '按最新' : '按片名' }}
         </button>
@@ -427,9 +443,10 @@ const comicOrderOpen = ref(false)
 const comicOrderText = ref('')
 const savingComicOrder = ref(false)
 const unlocked = ref(false)
-const activeLib = ref('all')
+const activeLib = ref('anime')
 const searchQuery = ref('')
 const animeSearchQuery = ref('')
+const searchReadonly = ref(true)
 const pendingAnimeSubjectId = ref(0)
 const sortBy = ref('recent')
 const items = ref([])
@@ -490,11 +507,28 @@ function showToast(msg) {
   }, 2600)
 }
 
+function clearSearch() {
+  searchQuery.value = ''
+  animeSearchQuery.value = ''
+  if (activeLib.value === 'comics') {
+    comicPage.value = 1
+    loadComics()
+  } else {
+    loadItems()
+  }
+}
+
 async function onLoggedIn(user) {
+  searchQuery.value = ''
+  animeSearchQuery.value = ''
+  searchReadonly.value = true
+  setTimeout(() => {
+    searchReadonly.value = false
+  }, 400)
   currentUser.value = user
   setPrivateToken('')
   unlocked.value = false
-  activeLib.value = 'all'
+  activeLib.value = 'anime'
   await refreshAll()
   try {
     const h = await apiFetch('/api/health')
@@ -509,6 +543,8 @@ async function logout() {
   } catch {}
   setPrivateToken('')
   unlocked.value = false
+  searchQuery.value = ''
+  animeSearchQuery.value = ''
   currentUser.value = null
   detailItem.value = null
   playerState.value = null
@@ -865,6 +901,9 @@ onMounted(async () => {
     authChecking.value = false
   }
   if (currentUser.value) {
+    setTimeout(() => {
+      searchReadonly.value = false
+    }, 400)
     await refreshAll()
     try {
       const h = await apiFetch('/api/health')
