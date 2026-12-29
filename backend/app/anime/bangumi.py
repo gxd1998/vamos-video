@@ -72,7 +72,7 @@ async def _get_bgm_client() -> httpx.AsyncClient:
         if _bgm_client is None or _bgm_client.is_closed:
             _bgm_client = httpx.AsyncClient(
                 timeout=httpx.Timeout(connect=4.5, read=10.0, write=10.0, pool=5.0),
-                limits=httpx.Limits(max_connections=20, max_keepalive_connections=10, keepalive_expiry=60.0),
+                limits=httpx.Limits(max_connections=20, max_keepalive_connections=10, keepalive_expiry=20.0),
                 headers=BGM_HEADERS,
                 follow_redirects=True,
                 proxy=CLASH_PROXY_URL or None,
@@ -147,7 +147,7 @@ async def _bgm_request(
                 break
             logger.debug("Bangumi request attempt %d/%d failed (%s): %s", attempt + 1, retries, type(exc).__name__, exc)
             # Recycle pooled socket if Clash dropped the TLS/TCP connection
-            if isinstance(exc, (httpx.ConnectError, httpx.RemoteProtocolError, httpx.ReadError)):
+            if isinstance(exc, (httpx.ConnectError, httpx.RemoteProtocolError, httpx.ReadError, httpx.TimeoutException)):
                 await _reset_bgm_client(client)
             if attempt + 1 < retries:
                 await asyncio.sleep(0.25 * (attempt + 1))
@@ -447,7 +447,7 @@ async def fetch_cached_image(raw_url: str) -> tuple[Path, str]:
             last_err = RuntimeError(f"HTTP {resp.status_code}")
         except Exception as exc:
             last_err = exc
-            if isinstance(exc, (httpx.ConnectError, httpx.RemoteProtocolError, httpx.ReadError)):
+            if isinstance(exc, (httpx.ConnectError, httpx.RemoteProtocolError, httpx.ReadError, httpx.TimeoutException)):
                 await _reset_bgm_client(client)
             await asyncio.sleep(0.25 * (attempt + 1))
     raise RuntimeError(f"封面拉取失败: {type(last_err).__name__}: {last_err}")
