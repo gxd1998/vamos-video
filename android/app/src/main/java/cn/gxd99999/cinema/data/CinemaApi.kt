@@ -617,26 +617,91 @@ object CinemaApi {
         )
     }
 
-    fun probeAnimeSubjectSources(ctx: Context, subjectId: Int, keyword: String = ""): List<AnimeProbedSource> {
-        val qs = if (keyword.isNotBlank()) "?keyword=${URLEncoder.encode(keyword.trim(), "UTF-8")}" else ""
+    private fun parseProbedSource(s: JSONObject): AnimeProbedSource = AnimeProbedSource(
+        sourceKey = s.optString("source_key"),
+        sourceName = s.optString("source_name"),
+        matched = s.optBoolean("matched", false),
+        matchedTitle = s.optString("matched_title"),
+        matchedSource = s.optString("matched_source"),
+        roads = parseRoads(s.optJSONArray("roads")),
+        error = s.optString("error")
+    )
+
+    private fun buildProbeQuery(keyword: String, includePrivate: Boolean, refresh: Boolean): String {
+        val parts = mutableListOf<String>()
+        if (keyword.isNotBlank()) parts.add("keyword=${URLEncoder.encode(keyword.trim(), "UTF-8")}")
+        if (includePrivate) parts.add("include_private=1")
+        if (refresh) parts.add("refresh=1")
+        return if (parts.isEmpty()) "" else "?" + parts.joinToString("&")
+    }
+
+    fun probeAnimeSubjectSources(
+        ctx: Context,
+        subjectId: Int,
+        keyword: String = "",
+        includePrivate: Boolean = false,
+        refresh: Boolean = false
+    ): List<AnimeProbedSource> {
+        val qs = buildProbeQuery(keyword, includePrivate, refresh)
         val o = request(ctx, "/api/anime/subject/$subjectId/sources$qs", readTimeoutMs = 35000)
         val arr = o.optJSONArray("sources") ?: JSONArray()
         val out = mutableListOf<AnimeProbedSource>()
         for (i in 0 until arr.length()) {
-            val s = arr.getJSONObject(i)
-            out.add(
-                AnimeProbedSource(
-                    sourceKey = s.optString("source_key"),
-                    sourceName = s.optString("source_name"),
-                    matched = s.optBoolean("matched", false),
-                    matchedTitle = s.optString("matched_title"),
-                    matchedSource = s.optString("matched_source"),
-                    roads = parseRoads(s.optJSONArray("roads")),
-                    error = s.optString("error")
-                )
-            )
+            out.add(parseProbedSource(arr.getJSONObject(i)))
         }
         return out
+    }
+
+    fun probeAnimeSubjectSourcesStream(
+        ctx: Context,
+        subjectId: Int,
+        keyword: String = "",
+        includePrivate: Boolean = false,
+        refresh: Boolean = false,
+        isCancelled: () -> Boolean = { false },
+        onMeta: (Int) -> Unit = {},
+        onSource: (AnimeProbedSource) -> Unit = {}
+    ) {
+        val qs = buildProbeQuery(keyword, includePrivate, refresh)
+        val base = Prefs.getServerUrl(ctx).trimEnd('/')
+        val url = URL("$base/api/anime/subject/$subjectId/sources/stream$qs")
+        val conn = (url.openConnection() as HttpURLConnection).apply {
+            requestMethod = "GET"
+            connectTimeout = 10000
+            readTimeout = 30000
+            setRequestProperty("Accept", "application/x-ndjson")
+            val authToken = Prefs.getAuthToken(ctx)
+            if (authToken.isNotBlank()) setRequestProperty("Authorization", "Bearer $authToken")
+            if (Prefs.privateToken.isNotBlank()) setRequestProperty("X-Private-Token", Prefs.privateToken)
+        }
+        try {
+            val code = conn.responseCode
+            if (code == 401) throw AuthRequiredException("登录已过期，请重新登录")
+            if (code !in 200..299) {
+                val errStream = conn.errorStream ?: conn.inputStream
+                val text = errStream?.let { BufferedReader(InputStreamReader(it, Charsets.UTF_8)).use { r -> r.readText() } } ?: ""
+                val detail = runCatching { JSONObject(text).optString("detail") }.getOrDefault("")
+                throw RuntimeException(detail.ifBlank { "HTTP $code" })
+            }
+            BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { reader ->
+                while (!isCancelled()) {
+                    val line = reader.readLine() ?: break
+                    val trimmed = line.trim()
+                    if (trimmed.isEmpty()) continue
+                    val msg = runCatching { JSONObject(trimmed) }.getOrNull() ?: continue
+                    when (msg.optString("type")) {
+                        "meta" -> onMeta(msg.optInt("total", 0))
+                        "source" -> {
+                            val srcObj = msg.optJSONObject("source")
+                            if (srcObj != null) onSource(parseProbedSource(srcObj))
+                        }
+                        "done" -> break
+                    }
+                }
+            }
+        } finally {
+            conn.disconnect()
+        }
     }
 
     private fun parseRoads(arr: JSONArray?): List<AnimeSourceRoad> {

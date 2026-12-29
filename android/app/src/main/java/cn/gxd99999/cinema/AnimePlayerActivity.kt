@@ -422,18 +422,64 @@ class AnimePlayerActivity : AppCompatActivity() {
             .show()
     }
 
-    private fun showEpisodesDialog() {
-        val labels = AnimePlaySession.episodes.mapIndexed { idx, ep ->
-            val mark = if (idx == currentIdx) "▶ " else ""
+    private var epDialogDesc: Boolean = false
+
+    private fun showEpisodesDialog(rangeIndex: Int? = null) {
+        val all = AnimePlaySession.episodes
+        if (all.isEmpty()) return
+        val ordered = all.mapIndexed { idx, ep -> idx to ep }.let { if (epDialogDesc) it.reversed() else it }
+        val pageSize = when {
+            ordered.size <= 60 -> ordered.size
+            ordered.size <= 300 -> 50
+            else -> 100
+        }
+        val totalPages = ((ordered.size + pageSize - 1) / pageSize).coerceAtLeast(1)
+        val curPage = (rangeIndex ?: run {
+            val pos = ordered.indexOfFirst { it.first == currentIdx }.coerceAtLeast(0)
+            pos / pageSize
+        }).coerceIn(0, totalPages - 1)
+
+        val start = curPage * pageSize
+        val end = (start + pageSize).coerceAtMost(ordered.size)
+        val slice = ordered.subList(start, end)
+        val rangeLabel = if (totalPages > 1) {
+            "（${slice.first().second.epLabel}-${slice.last().second.epLabel} / 共${all.size}集）"
+        } else {
+            "（共${all.size}集）"
+        }
+
+        val labels = slice.map { (origIdx, ep) ->
+            val mark = if (origIdx == currentIdx) "▶ " else ""
             val loc = if (ep.cacheReady) " [本地]" else ""
             val nm = ep.nameCn.ifBlank { ep.name }
             "${mark}第 ${ep.epLabel} 集$loc" + if (nm.isNotBlank()) " · $nm" else ""
         }.toTypedArray()
-        AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-            .setTitle("选择剧集")
-            .setItems(labels) { _, which -> switchEpisode(which) }
+
+        val builder = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle("选择剧集$rangeLabel")
+            .setItems(labels) { _, which -> switchEpisode(slice[which].first) }
             .setNegativeButton("关闭", null)
-            .show()
+            .setPositiveButton(if (epDialogDesc) "切正序" else "切倒序") { _, _ ->
+                epDialogDesc = !epDialogDesc
+                showEpisodesDialog(0)
+            }
+
+        if (totalPages > 1) {
+            builder.setNeutralButton("切换分段") { _, _ ->
+                val rangeLabels = (0 until totalPages).map { p ->
+                    val s = p * pageSize
+                    val e = (s + pageSize).coerceAtMost(ordered.size)
+                    val curMark = if (p == curPage) "  ✓" else ""
+                    "第 ${ordered[s].second.epLabel} - ${ordered[e - 1].second.epLabel} 集$curMark"
+                }.toTypedArray()
+                AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                    .setTitle("选择集数分段")
+                    .setItems(rangeLabels) { _, pickedPage -> showEpisodesDialog(pickedPage) }
+                    .setNegativeButton("返回") { _, _ -> showEpisodesDialog(curPage) }
+                    .show()
+            }
+        }
+        builder.show()
     }
 
     private fun showSpeedDialog() {

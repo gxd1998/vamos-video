@@ -6,10 +6,12 @@ import android.graphics.Color
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.text.InputType
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.widget.EditText
+import android.widget.HorizontalScrollView
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
@@ -27,22 +29,34 @@ import cn.gxd99999.cinema.data.CinemaApi
 import cn.gxd99999.cinema.data.ImageLoader
 import cn.gxd99999.cinema.data.Prefs
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
 class AnimeDetailActivity : AppCompatActivity() {
 
     private val io = Executors.newSingleThreadExecutor()
+    private val probeIo = Executors.newCachedThreadPool()
     private val main = Handler(Looper.getMainLooper())
+    private val probeSerialGen = AtomicInteger(0)
 
     private var subjectId: Int = 0
     private var tvMode: Boolean = false
     private var detail: AnimeSubjectDetail? = null
-    private var probedSources: List<AnimeProbedSource> = emptyList()
+    private val probedSources = mutableListOf<AnimeProbedSource>()
+    private var probeTotal: Int = 0
     private var activeSourceKey: String = ""
     private var activeRoadIdx: Int = 0
+    private var lastCustomKeyword: String = ""
+    private var includePrivateSources: Boolean = false
+
+    private var epDesc: Boolean = false
+    private var epPage: Int = 0
+    private var initialPageSynced: Boolean = false
+    private var highlightedSort: Double? = null
 
     private lateinit var tvHeader: TextView
+    private lateinit var btnPrivateProbe: TextView
     private lateinit var ivPoster: ImageView
     private lateinit var tvTitle: TextView
     private lateinit var tvMeta: TextView
@@ -53,6 +67,11 @@ class AnimeDetailActivity : AppCompatActivity() {
     private lateinit var tvSourceStatus: TextView
     private lateinit var sourcesBox: LinearLayout
     private lateinit var roadsBox: LinearLayout
+    private lateinit var tvEpsHeader: TextView
+    private lateinit var btnEpJump: TextView
+    private lateinit var btnEpOrder: TextView
+    private lateinit var hsvEpRanges: HorizontalScrollView
+    private lateinit var epRangesBox: LinearLayout
     private lateinit var epAdapter: EpisodeAdapter
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -78,6 +97,7 @@ class AnimeDetailActivity : AppCompatActivity() {
         }
 
         tvHeader = findViewById(R.id.tv_ad_header)
+        btnPrivateProbe = findViewById(R.id.btn_ad_private_probe)
         ivPoster = findViewById(R.id.iv_ad_poster)
         tvTitle = findViewById(R.id.tv_ad_title)
         tvMeta = findViewById(R.id.tv_ad_meta)
@@ -88,17 +108,34 @@ class AnimeDetailActivity : AppCompatActivity() {
         tvSourceStatus = findViewById(R.id.tv_ad_source_status)
         sourcesBox = findViewById(R.id.ad_sources_container)
         roadsBox = findViewById(R.id.ad_roads_container)
+        tvEpsHeader = findViewById(R.id.tv_ad_eps_header)
+        btnEpJump = findViewById(R.id.btn_ad_ep_jump)
+        btnEpOrder = findViewById(R.id.btn_ad_ep_order)
+        hsvEpRanges = findViewById(R.id.hsv_ad_ep_ranges)
+        epRangesBox = findViewById(R.id.ad_ep_ranges_container)
 
         val rv = findViewById<RecyclerView>(R.id.rv_ad_episodes)
         rv.layoutManager = GridLayoutManager(this, if (tvMode) 6 else 3)
         epAdapter = EpisodeAdapter(
-            onClick = { idx -> openPlayer(idx) },
+            onClick = { origIdx -> openPlayer(origIdx) },
             onLongClick = { ep -> enqueueSingleCache(ep) }
         )
         rv.adapter = epAdapter
 
         findViewById<View>(R.id.btn_ad_back).setOnClickListener { finish() }
         findViewById<View>(R.id.btn_ad_rescan_src).setOnClickListener { showCustomKeywordDialog() }
+        refreshPrivateProbeBtn()
+        btnPrivateProbe.setOnClickListener {
+            includePrivateSources = !includePrivateSources
+            refreshPrivateProbeBtn()
+            probeSources(lastCustomKeyword, refresh = true)
+        }
+        btnEpJump.setOnClickListener { showJumpEpisodeDialog() }
+        btnEpOrder.setOnClickListener {
+            epDesc = !epDesc
+            epPage = 0
+            renderEpisodesSection()
+        }
         btnPlay.setOnClickListener {
             val eps = currentEpisodes()
             val rs = detail?.resumeEpSort ?: 1.0
@@ -111,10 +148,26 @@ class AnimeDetailActivity : AppCompatActivity() {
         loadDetail(probeAfter = true)
     }
 
+    override fun onDestroy() {
+        probeSerialGen.incrementAndGet()
+        super.onDestroy()
+    }
+
     override fun onResume() {
         super.onResume()
+        refreshPrivateProbeBtn()
         if (detail != null) {
             loadDetail(probeAfter = false)
+        }
+    }
+
+    private fun refreshPrivateProbeBtn() {
+        val unlocked = Prefs.privateToken.isNotBlank()
+        btnPrivateProbe.visibility = if (unlocked) View.VISIBLE else View.GONE
+        if (unlocked) {
+            btnPrivateProbe.text = if (includePrivateSources) "🔒 已含私密源" else "🔒 +私密源"
+            btnPrivateProbe.setBackgroundResource(if (includePrivateSources) R.drawable.bg_btn_gold else R.drawable.bg_btn_dark)
+            btnPrivateProbe.setTextColor(if (includePrivateSources) Color.parseColor("#090B10") else Color.parseColor("#E5E7EB"))
         }
     }
 
@@ -178,31 +231,181 @@ class AnimeDetailActivity : AppCompatActivity() {
         } else {
             "▶ 播放第 ${resEp?.epLabel ?: "1"} 集"
         }
-        epAdapter.submit(eps)
+        if (!initialPageSynced && eps.isNotEmpty()) {
+            initialPageSynced = true
+            syncPageToSort(d.resumeEpSort)
+        }
+        renderEpisodesSection()
     }
 
-    private fun probeSources(customKw: String) {
-        tvSourceStatus.text = "正在并发探测启用的 AnimeFlow 源..."
-        io.execute {
+    private fun orderedEpisodesWithIndex(): List<Pair<Int, AnimeEpisodeInfo>> {
+        val base = currentEpisodes().mapIndexed { idx, ep -> idx to ep }
+        return if (epDesc) base.reversed() else base
+    }
+
+    private fun pageSizeFor(total: Int): Int = when {
+        total <= 60 -> total.coerceAtLeast(1)
+        total <= 300 -> 50
+        else -> 100
+    }
+
+    private fun syncPageToSort(targetSort: Double) {
+        val ordered = orderedEpisodesWithIndex()
+        if (ordered.size <= 60) {
+            epPage = 0
+            return
+        }
+        val pos = ordered.indexOfFirst { abs(it.second.sort - targetSort) < 0.01 }
+        epPage = if (pos >= 0) pos / pageSizeFor(ordered.size) else 0
+    }
+
+    private fun renderEpisodesSection() {
+        val ordered = orderedEpisodesWithIndex()
+        val total = ordered.size
+        tvEpsHeader.text = "选集 ($total) · 长按缓存"
+        btnEpOrder.visibility = if (total > 1) View.VISIBLE else View.GONE
+        btnEpOrder.text = if (epDesc) "↓ 倒序" else "↑ 正序"
+
+        val needsPaging = total > 60
+        btnEpJump.visibility = if (needsPaging) View.VISIBLE else View.GONE
+        hsvEpRanges.visibility = if (needsPaging) View.VISIBLE else View.GONE
+
+        if (!needsPaging) {
+            epAdapter.submit(ordered, highlightedSort)
+            return
+        }
+
+        val pageSize = pageSizeFor(total)
+        val totalPages = ((total + pageSize - 1) / pageSize).coerceAtLeast(1)
+        if (epPage !in 0 until totalPages) epPage = 0
+
+        epRangesBox.removeAllViews()
+        val d = resources.displayMetrics.density
+        for (p in 0 until totalPages) {
+            val s = p * pageSize
+            val e = (s + pageSize).coerceAtMost(total)
+            val firstLbl = ordered[s].second.epLabel
+            val lastLbl = ordered[e - 1].second.epLabel
+            val lbl = if (firstLbl == lastLbl) firstLbl else "$firstLbl-$lastLbl"
+            val tv = TextView(this).apply {
+                text = lbl
+                textSize = 12f
+                isFocusable = true
+                setPadding((11 * d).toInt(), (5 * d).toInt(), (11 * d).toInt(), (5 * d).toInt())
+                val sel = p == epPage
+                setBackgroundResource(if (sel) R.drawable.bg_btn_gold else R.drawable.bg_btn_dark)
+                setTextColor(if (sel) Color.parseColor("#090B10") else Color.parseColor("#CBD5E1"))
+                val lp = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+                lp.marginEnd = (6 * d).toInt()
+                layoutParams = lp
+                setOnClickListener {
+                    epPage = p
+                    highlightedSort = null
+                    renderEpisodesSection()
+                }
+            }
+            epRangesBox.addView(tv)
+        }
+
+        val start = epPage * pageSize
+        val end = (start + pageSize).coerceAtMost(total)
+        epAdapter.submit(ordered.subList(start, end), highlightedSort)
+    }
+
+    private fun showJumpEpisodeDialog() {
+        val input = EditText(this).apply {
+            hint = "输入集数（如 1085）"
+            inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL
+            setTextColor(Color.WHITE)
+            setHintTextColor(Color.GRAY)
+            setPadding(40, 28, 40, 28)
+        }
+        AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle("快速跳转到指定集")
+            .setView(input)
+            .setNegativeButton("取消", null)
+            .setPositiveButton("定位") { _, _ ->
+                val target = input.text.toString().trim().toDoubleOrNull()
+                if (target == null) return@setPositiveButton
+                val ordered = orderedEpisodesWithIndex()
+                val pos = ordered.indexOfFirst { abs(it.second.sort - target) < 0.01 }
+                if (pos < 0) {
+                    Toast.makeText(this, "未找到第 ${input.text} 集", Toast.LENGTH_SHORT).show()
+                    return@setPositiveButton
+                }
+                epPage = pos / pageSizeFor(ordered.size)
+                highlightedSort = ordered[pos].second.sort
+                renderEpisodesSection()
+            }
+            .show()
+    }
+
+    private fun probeSources(customKw: String, refresh: Boolean = false) {
+        val serial = probeSerialGen.incrementAndGet()
+        lastCustomKeyword = customKw
+        probedSources.clear()
+        probeTotal = 0
+        activeSourceKey = ""
+        activeRoadIdx = 0
+        renderSourceChips()
+        tvSourceStatus.text = "正在并发探测可用播放源..."
+
+        probeIo.execute {
             try {
-                val list = CinemaApi.probeAnimeSubjectSources(this, subjectId, customKw)
+                CinemaApi.probeAnimeSubjectSourcesStream(
+                    this,
+                    subjectId = subjectId,
+                    keyword = customKw,
+                    includePrivate = includePrivateSources,
+                    refresh = refresh,
+                    isCancelled = { probeSerialGen.get() != serial || isFinishing },
+                    onMeta = { total ->
+                        main.post {
+                            if (probeSerialGen.get() != serial) return@post
+                            probeTotal = total
+                            tvSourceStatus.text = "正在并发探测播放源 (0 / $probeTotal)..."
+                        }
+                    },
+                    onSource = { src ->
+                        main.post {
+                            if (probeSerialGen.get() != serial) return@post
+                            probedSources.add(src)
+                            val matched = matchedSources()
+                            if (src.matched && src.roads.isNotEmpty()) {
+                                val pref = detail?.preferredSourceKey.orEmpty()
+                                if (activeSourceKey.isBlank() || (pref.isNotBlank() && src.sourceKey == pref)) {
+                                    activeSourceKey = src.sourceKey
+                                    activeRoadIdx = 0
+                                }
+                                renderSourceChips()
+                                if (detail?.episodes.isNullOrEmpty()) {
+                                    renderEpisodesSection()
+                                }
+                            }
+                            val progressTxt = if (probeTotal > 0) " (${probedSources.size} / $probeTotal)" else ""
+                            val hitTxt = if (matched.isNotEmpty()) " · 已命中 ${matched.size} 个" else ""
+                            tvSourceStatus.text = "正在并发探测播放源$progressTxt$hitTxt"
+                        }
+                    }
+                )
                 main.post {
-                    probedSources = list
+                    if (probeSerialGen.get() != serial) return@post
                     val matched = matchedSources()
-                    if (matched.isNotEmpty()) {
-                        val pref = detail?.preferredSourceKey.orEmpty()
-                        activeSourceKey = matched.find { it.sourceKey == pref }?.sourceKey ?: matched.first().sourceKey
-                        activeRoadIdx = 0
-                        tvSourceStatus.text = "匹配成功 ${matched.size} / ${list.size} 个播放源"
+                    tvSourceStatus.text = if (matched.isNotEmpty()) {
+                        "匹配成功 ${matched.size} / ${probedSources.size} 个播放源"
                     } else {
-                        activeSourceKey = ""
-                        tvSourceStatus.text = "未自动匹配到可用源，可点右上「换词搜源」尝试简称"
+                        "未自动匹配到可用源，可点右上「换词搜源」尝试简称"
                     }
                     renderSourceChips()
-                    epAdapter.submit(currentEpisodes())
+                    if (detail?.episodes.isNullOrEmpty()) {
+                        renderEpisodesSection()
+                    }
                 }
             } catch (e: Exception) {
-                main.post { tvSourceStatus.text = "探测播放源失败：${e.message}" }
+                main.post {
+                    if (probeSerialGen.get() != serial) return@post
+                    tvSourceStatus.text = "探测播放源失败：${e.message}"
+                }
             }
         }
     }
@@ -359,7 +562,7 @@ class AnimeDetailActivity : AppCompatActivity() {
             .setView(input)
             .setNegativeButton("取消", null)
             .setPositiveButton("重新探测") { _, _ ->
-                probeSources(input.text.toString().trim())
+                probeSources(input.text.toString().trim(), refresh = true)
             }
             .show()
     }
@@ -378,7 +581,7 @@ class AnimeDetailActivity : AppCompatActivity() {
             coverUrl = d.coverUrl,
             episodes = eps,
             initialIndex = epIdx,
-            probedSources = probedSources,
+            probedSources = probedSources.toList(),
             sourceKey = activeSourceKey,
             roadIdx = activeRoadIdx
         )
@@ -390,10 +593,12 @@ class AnimeDetailActivity : AppCompatActivity() {
         private val onLongClick: (AnimeEpisodeInfo) -> Unit
     ) : RecyclerView.Adapter<EpisodeAdapter.VH>() {
 
-        private var list: List<AnimeEpisodeInfo> = emptyList()
+        private var list: List<Pair<Int, AnimeEpisodeInfo>> = emptyList()
+        private var highlightSort: Double? = null
 
-        fun submit(items: List<AnimeEpisodeInfo>) {
+        fun submit(items: List<Pair<Int, AnimeEpisodeInfo>>, highlight: Double? = null) {
             list = items
+            highlightSort = highlight
             notifyDataSetChanged()
         }
 
@@ -416,7 +621,8 @@ class AnimeDetailActivity : AppCompatActivity() {
         override fun getItemCount(): Int = list.size
 
         override fun onBindViewHolder(holder: VH, position: Int) {
-            val ep = list[position]
+            val (origIdx, ep) = list[position]
+            val isHighlighted = highlightSort != null && abs(highlightSort!! - ep.sort) < 0.01
             val tag = when {
                 ep.cacheReady -> "\n本地"
                 ep.cacheStatus in listOf("pending", "resolving", "downloading") -> "\n缓存 ${ep.cacheProgressPct.toInt()}%"
@@ -425,15 +631,16 @@ class AnimeDetailActivity : AppCompatActivity() {
                 else -> ""
             }
             holder.tv.text = "第 ${ep.epLabel} 集$tag"
-            holder.tv.setBackgroundResource(R.drawable.bg_btn_dark)
+            holder.tv.setBackgroundResource(if (isHighlighted) R.drawable.bg_btn_gold else R.drawable.bg_btn_dark)
             holder.tv.setTextColor(
                 when {
+                    isHighlighted -> Color.parseColor("#090B10")
                     ep.cacheReady -> Color.parseColor("#86EFAC")
                     ep.completed -> Color.parseColor("#8B95A8")
                     else -> Color.parseColor("#F3F4F6")
                 }
             )
-            holder.tv.setOnClickListener { onClick(position) }
+            holder.tv.setOnClickListener { onClick(origIdx) }
             holder.tv.setOnLongClickListener {
                 onLongClick(ep)
                 true
