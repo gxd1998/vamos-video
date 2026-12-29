@@ -598,6 +598,18 @@ def _probe_cache_set(key: tuple[int, str, bool], data: list[dict[str, Any]]) -> 
     _PROBE_CACHE[key] = (time.time(), data)
 
 
+def _extract_short_title(title: str) -> str:
+    """Strip subtitle after ～ / ~ / : / ： / （ / ( for cleaner source search (e.g. 黑兽～xxx～ -> 黑兽)."""
+    t = (title or "").strip()
+    if not t:
+        return ""
+    m = re.split(r"[～~：:\-—–（(\[【]", t, maxsplit=1)
+    head = m[0].strip() if m else ""
+    if len(head) >= 2 and head != t:
+        return head
+    return ""
+
+
 async def _prepare_probe_context(
     subject_id: int,
     keyword: str,
@@ -612,6 +624,11 @@ async def _prepare_probe_context(
         raise HTTPException(status_code=502, detail=str(exc))
     titles = [t for t in [keyword.strip(), detail.get("title_cn"), detail.get("title"), detail.get("original_title")] if t]
     titles.extend(detail.get("aliases") or [])
+    # Add short main-title variant (before ～/:/() etc.) so matching and fallback hit cleanly
+    for base in list(titles[:3]):
+        short = _extract_short_title(base)
+        if short and short not in titles:
+            titles.append(short)
     titles = list(dict.fromkeys(titles))
     primary_kw = titles[0] if titles else ""
 
@@ -630,20 +647,30 @@ async def _probe_single_source(
     src: dict[str, Any],
     titles: list[str],
     primary_kw: str,
+    *,
+    user_custom_kw: bool = False,
 ) -> dict[str, Any]:
     row = rules.get_source_row(src["source_key"])
     is_priv = bool(src.get("is_private"))
     prio = int(src.get("priority") or 100)
-    search_timeout = 18.0 if is_priv else 8.0
+    # Private Playwright sources (like hanime-bridge) do multi-step search; prefer short main title to avoid 20s+ misses
+    effective_kw = primary_kw
+    if is_priv:
+        short_kw = _extract_short_title(primary_kw)
+        if short_kw:
+            effective_kw = short_kw
+    search_timeout = 35.0 if is_priv else 8.0
     fallback_timeout = 6.0
-    chapter_timeout = 15.0 if is_priv else 8.0
+    chapter_timeout = 20.0 if is_priv else 8.0
     try:
         t0 = time.monotonic()
-        search_items = await asyncio.wait_for(rules.search_source(row, primary_kw), timeout=search_timeout)
+        search_items = await asyncio.wait_for(rules.search_source(row, effective_kw), timeout=search_timeout)
         elapsed = time.monotonic() - t0
         # Only try secondary title if the source responded quickly and returned 0 results
-        if not search_items and len(titles) > 1 and not is_priv and elapsed < 4.5:
-            search_items = await asyncio.wait_for(rules.search_source(row, titles[1]), timeout=fallback_timeout)
+        if not search_items and not is_priv and elapsed < 4.5:
+            fallback_kw = _extract_short_title(primary_kw) or (titles[1] if len(titles) > 1 else "")
+            if fallback_kw and fallback_kw != effective_kw:
+                search_items = await asyncio.wait_for(rules.search_source(row, fallback_kw), timeout=fallback_timeout)
         best = rules.pick_best_search_match(titles, search_items)
         if not best:
             return {
