@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import re
 from typing import Any, Optional
@@ -14,6 +15,40 @@ from .sniffer import ResolvedStream, get_captured_playlist
 logger = logging.getLogger("vamos.anime.proxy")
 
 _URI_ATTR_RE = re.compile(r'URI="([^"]+)"')
+
+_clients: dict[bool, Optional[httpx.AsyncClient]] = {False: None, True: None}
+_clients_lock = asyncio.Lock()
+
+
+async def _get_stream_client(use_clash: bool) -> httpx.AsyncClient:
+    key = bool(use_clash and CLASH_PROXY_URL)
+    c = _clients.get(key)
+    if c is not None and not c.is_closed:
+        return c
+    async with _clients_lock:
+        c = _clients.get(key)
+        if c is None or c.is_closed:
+            c = httpx.AsyncClient(
+                timeout=httpx.Timeout(connect=12.0, read=120.0, write=15.0, pool=15.0),
+                limits=httpx.Limits(max_connections=40, max_keepalive_connections=20, keepalive_expiry=60.0),
+                follow_redirects=True,
+                verify=False,
+                proxy=CLASH_PROXY_URL if key else None,
+            )
+            _clients[key] = c
+    return c
+
+
+async def close_clients() -> None:
+    async with _clients_lock:
+        for k in list(_clients.keys()):
+            c = _clients[k]
+            _clients[k] = None
+            if c is not None and not c.is_closed:
+                try:
+                    await c.aclose()
+                except Exception:
+                    pass
 
 
 def _sign_url(url: str, *, referer: str = "", ua: str = "", use_clash: bool = False) -> str:
@@ -125,8 +160,8 @@ async def proxy_media_stream(tk: str, request: Request) -> Response:
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
         "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
     )
-    use_clash = bool(payload.get("c"))
-    proxy = CLASH_PROXY_URL if (use_clash and CLASH_PROXY_URL) else None
+    is_loopback = parsed.hostname in ("127.0.0.1", "localhost", "::1")
+    use_clash = bool(payload.get("c")) and not is_loopback
 
     req_headers: dict[str, str] = {"User-Agent": ua, "Accept": "*/*"}
     if referer:
@@ -139,24 +174,17 @@ async def proxy_media_stream(tk: str, request: Request) -> Response:
     if range_hdr:
         req_headers["Range"] = range_hdr
 
-    client = httpx.AsyncClient(
-        timeout=httpx.Timeout(connect=15.0, read=120.0, write=15.0, pool=15.0),
-        follow_redirects=True,
-        verify=False,
-        proxy=proxy,
-    )
+    client = await _get_stream_client(use_clash)
     upstream_method = "HEAD" if request.method == "HEAD" else "GET"
     try:
         req = client.build_request(upstream_method, target_url, headers=req_headers)
         resp = await client.send(req, stream=True)
     except Exception as exc:
-        await client.aclose()
         raise HTTPException(status_code=502, detail=f"上游连接失败: {exc}")
 
     if resp.status_code >= 400:
         code = resp.status_code
         await resp.aclose()
-        await client.aclose()
         raise HTTPException(status_code=502, detail=f"上游返回 HTTP {code}")
 
     if request.method == "HEAD":
@@ -167,7 +195,6 @@ async def proxy_media_stream(tk: str, request: Request) -> Response:
         mtype = resp.headers.get("content-type") or "video/mp4"
         sc = resp.status_code
         await resp.aclose()
-        await client.aclose()
         return Response(status_code=sc, media_type=mtype, headers=out_h)
 
     final_url = str(resp.url)
@@ -180,7 +207,6 @@ async def proxy_media_stream(tk: str, request: Request) -> Response:
             body = await resp.aread()
         finally:
             await resp.aclose()
-            await client.aclose()
         text = body.decode("utf-8", errors="replace")
         if text.lstrip().startswith("#EXTM3U"):
             rewritten = rewrite_m3u8_content(text, final_url, referer=referer, ua=ua, use_clash=use_clash)
@@ -201,13 +227,12 @@ async def proxy_media_stream(tk: str, request: Request) -> Response:
 
     async def _iter_bytes():
         try:
-            async for chunk in resp.aiter_bytes(chunk_size=64 * 1024):
+            async for chunk in resp.aiter_bytes(chunk_size=256 * 1024):
                 if await request.is_disconnected():
                     break
                 yield chunk
         finally:
             await resp.aclose()
-            await client.aclose()
 
     return StreamingResponse(
         _iter_bytes(),
