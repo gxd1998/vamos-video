@@ -341,9 +341,15 @@ class AnimeCacheManager:
             hdrs += f"Referer: {resolved.referer}\r\n"
 
         env = os.environ.copy()
-        if use_clash and CLASH_PROXY_URL:
+        is_loopback = input_src.startswith(("http://127.0.0.1", "http://localhost", "http://[::1]"))
+        if use_clash and CLASH_PROXY_URL and not is_loopback:
             env["http_proxy"] = CLASH_PROXY_URL
             env["https_proxy"] = CLASH_PROXY_URL
+            env["HTTP_PROXY"] = CLASH_PROXY_URL
+            env["HTTPS_PROXY"] = CLASH_PROXY_URL
+        else:
+            for k in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"):
+                env.pop(k, None)
 
         cmd = [
             "ffmpeg",
@@ -351,15 +357,22 @@ class AnimeCacheManager:
             "-loglevel",
             "error",
             "-protocol_whitelist",
-            "file,http,https,tcp,tls,crypto",
+            "file,http,https,httpproxy,tcp,tls,crypto,data,pipe",
             "-headers",
             hdrs,
-            "-reconnect",
-            "1",
-            "-reconnect_streamed",
-            "1",
-            "-reconnect_delay_max",
-            "5",
+        ]
+        if resolved.is_hls:
+            cmd.extend(["-allowed_extensions", "ALL"])
+        if not tmp_m3u8:
+            cmd.extend([
+                "-reconnect",
+                "1",
+                "-reconnect_streamed",
+                "1",
+                "-reconnect_delay_max",
+                "5",
+            ])
+        cmd.extend([
             "-i",
             input_src,
             "-c",
@@ -369,7 +382,7 @@ class AnimeCacheManager:
             "-progress",
             "pipe:1",
             str(tmp_path),
-        ]
+        ])
 
         # Estimate target duration (~24 min default for anime) for progress bar
         est_dur_sec = 24 * 60.0
