@@ -41,18 +41,20 @@
       </div>
 
       <div class="nav-right">
-        <div style="position:relative;display:inline-flex;align-items:center">
+        <form role="search" autocomplete="off" @submit.prevent style="position:relative;display:inline-flex;align-items:center">
           <input
             class="search-box"
             type="search"
             name="cinema_filter_q"
-            autocomplete="new-password"
+            autocomplete="off"
             autocapitalize="off"
             spellcheck="false"
             :readonly="searchReadonly"
             v-model="searchQuery"
             :placeholder="activeLib === 'anime' ? '搜索在线/本地番剧...' : '搜索片名 / 番号 / 番剧...'"
+            @mousedown="searchReadonly = false"
             @focus="searchReadonly = false"
+            @blur="searchReadonly = true"
             @input="debouncedLoadItems"
           />
           <button
@@ -62,7 +64,7 @@
             @click="clearSearch"
             style="position:absolute;right:8px;background:none;border:none;color:var(--muted);cursor:pointer;font-size:13px;padding:2px 4px"
           >✕</button>
-        </div>
+        </form>
         <button v-if="activeLib !== 'anime' && activeLib !== 'comics'" class="btn" @click="toggleSort" title="切换排序">
           {{ sortBy === 'recent' ? '按最新' : '按片名' }}
         </button>
@@ -522,9 +524,6 @@ async function onLoggedIn(user) {
   searchQuery.value = ''
   animeSearchQuery.value = ''
   searchReadonly.value = true
-  setTimeout(() => {
-    searchReadonly.value = false
-  }, 400)
   currentUser.value = user
   setPrivateToken('')
   unlocked.value = false
@@ -901,9 +900,7 @@ onMounted(async () => {
     authChecking.value = false
   }
   if (currentUser.value) {
-    setTimeout(() => {
-      searchReadonly.value = false
-    }, 400)
+    searchReadonly.value = true
     await refreshAll()
     try {
       const h = await apiFetch('/api/health')

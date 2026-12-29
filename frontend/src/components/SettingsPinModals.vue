@@ -6,24 +6,27 @@
       <p style="font-size:12px;color:var(--muted);margin-bottom:16px">
         输入 PIN 码解锁隐藏目录，关闭标签页或点击上锁即自动隐藏。
       </p>
-      <div class="field">
-        <input
-          ref="pinInputEl"
-          class="input"
-          type="password"
-          v-model="pin"
-          placeholder="输入 PIN 码"
-          style="text-align:center;letter-spacing:8px;font-size:20px"
-          @keyup.enter="submitPin"
-        />
-      </div>
-      <p v-if="err" style="color:#f5b4b4;font-size:12px;margin-bottom:12px">{{ err }}</p>
-      <div style="display:flex;gap:10px">
-        <button class="btn" style="flex:1;justify-content:center" @click="$emit('close')">取消</button>
-        <button class="btn btn-primary" style="flex:1;justify-content:center" :disabled="busy" @click="submitPin">
-          {{ busy ? '验证中...' : '解锁' }}
-        </button>
-      </div>
+      <form autocomplete="off" @submit.prevent="submitPin">
+        <div class="field">
+          <input
+            ref="pinInputEl"
+            class="input"
+            type="password"
+            name="private_pin_unlock"
+            autocomplete="one-time-code"
+            v-model="pin"
+            placeholder="输入 PIN 码"
+            style="text-align:center;letter-spacing:8px;font-size:20px"
+          />
+        </div>
+        <p v-if="err" style="color:#f5b4b4;font-size:12px;margin-bottom:12px">{{ err }}</p>
+        <div style="display:flex;gap:10px">
+          <button type="button" class="btn" style="flex:1;justify-content:center" @click="$emit('close')">取消</button>
+          <button type="submit" class="btn btn-primary" style="flex:1;justify-content:center" :disabled="busy">
+            {{ busy ? '验证中...' : '解锁' }}
+          </button>
+        </div>
+      </form>
     </div>
   </div>
 
@@ -74,39 +77,48 @@
           </div>
         </div>
 
-        <div class="setting-block">
+        <form class="setting-block" autocomplete="off" @submit.prevent="submitChangePassword">
           <h4>修改登录密码</h4>
+          <input
+            type="text"
+            autocomplete="username"
+            :value="currentUser?.username || ''"
+            readonly
+            tabindex="-1"
+            aria-hidden="true"
+            style="position:absolute;left:-9999px;width:1px;height:1px;opacity:0;pointer-events:none"
+          />
           <div class="field">
-            <input class="input" type="password" v-model="oldPwd" placeholder="当前密码" />
+            <input class="input" type="password" name="old_login_pwd" autocomplete="new-password" v-model="oldPwd" placeholder="当前密码" />
           </div>
           <div class="field">
-            <input class="input" type="password" v-model="newPwd" placeholder="新密码（6~64 位）" />
+            <input class="input" type="password" name="new_login_pwd" autocomplete="new-password" v-model="newPwd" placeholder="新密码（6~64 位）" />
           </div>
-          <button class="btn btn-primary" @click="submitChangePassword">更新登录密码</button>
-        </div>
+          <button type="submit" class="btn btn-primary">更新登录密码</button>
+        </form>
 
         <template v-if="currentUser?.is_admin">
-          <div class="setting-block">
+          <form class="setting-block" autocomplete="off" @submit.prevent="saveTmdbKey">
             <h4>TMDB 中文刮削配置（可选）</h4>
             <p style="font-size:12px;color:var(--muted);margin-bottom:8px">
               当前状态：{{ serverSettings.has_tmdb_key ? '✅ 已配置 Key' : '未配置（仅使用本地封面与自动抽帧）' }}
             </p>
             <div style="display:flex;gap:8px">
-              <input class="input" v-model="tmdbKey" placeholder="输入 TMDB API Key (v3)" />
-              <button class="btn btn-primary" @click="saveTmdbKey">保存</button>
+              <input class="input" name="tmdb_api_key" autocomplete="off" v-model="tmdbKey" placeholder="输入 TMDB API Key (v3)" />
+              <button type="submit" class="btn btn-primary">保存</button>
             </div>
-          </div>
+          </form>
 
-          <div class="setting-block">
+          <form class="setting-block" autocomplete="off" @submit.prevent="submitChangePin">
             <h4>修改私密片库 PIN 码</h4>
             <div class="field">
-              <input class="input" type="password" v-model="oldPin" placeholder="原 PIN 码（默认 1234）" />
+              <input class="input" type="password" name="old_private_pin" autocomplete="one-time-code" v-model="oldPin" placeholder="原 PIN 码（默认 1234）" />
             </div>
             <div class="field">
-              <input class="input" type="password" v-model="newPin" placeholder="新 PIN 码（4~16 位）" />
+              <input class="input" type="password" name="new_private_pin" autocomplete="one-time-code" v-model="newPin" placeholder="新 PIN 码（4~16 位）" />
             </div>
-            <button class="btn btn-primary" @click="submitChangePin">更新 PIN 码</button>
-          </div>
+            <button type="submit" class="btn btn-primary">更新 PIN 码</button>
+          </form>
         </template>
       </div>
 
@@ -169,19 +181,19 @@
 
       <!-- Tab 3: Multi-User Management (Admin) -->
       <div v-else-if="tab === 'users'">
-        <div class="setting-block" style="border-top:none;padding-top:0">
+        <form class="setting-block" autocomplete="off" style="border-top:none;padding-top:0" @submit.prevent="createMember">
           <h4>新增成员账号</h4>
           <div class="user-create-grid">
-            <input class="input" v-model="newUser.username" placeholder="用户名（2~32位）" />
-            <input class="input" v-model="newUser.display_name" placeholder="昵称（可选）" />
-            <input class="input" type="password" v-model="newUser.password" placeholder="初始密码（≥6位）" />
+            <input class="input" name="new_member_user" autocomplete="off" v-model="newUser.username" placeholder="用户名（2~32位）" />
+            <input class="input" name="new_member_nick" autocomplete="off" v-model="newUser.display_name" placeholder="昵称（可选）" />
+            <input class="input" type="password" name="new_member_pwd" autocomplete="new-password" v-model="newUser.password" placeholder="初始密码（≥6位）" />
             <label class="chk">
               <input type="checkbox" v-model="newUser.can_access_private" />
               允许解锁私密库
             </label>
-            <button class="btn btn-primary" @click="createMember">创建账号</button>
+            <button type="submit" class="btn btn-primary">创建账号</button>
           </div>
-        </div>
+        </form>
 
         <div class="setting-block">
           <h4>成员列表 ({{ usersList.length }})</h4>
