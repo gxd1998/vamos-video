@@ -29,14 +29,33 @@ async def _get_stream_client(use_clash: bool) -> httpx.AsyncClient:
         c = _clients.get(key)
         if c is None or c.is_closed:
             c = httpx.AsyncClient(
-                timeout=httpx.Timeout(connect=12.0, read=120.0, write=15.0, pool=15.0),
-                limits=httpx.Limits(max_connections=40, max_keepalive_connections=20, keepalive_expiry=60.0),
+                timeout=httpx.Timeout(connect=10.0, read=120.0, write=15.0, pool=15.0),
+                limits=httpx.Limits(max_connections=40, max_keepalive_connections=16, keepalive_expiry=15.0),
                 follow_redirects=True,
                 verify=False,
                 proxy=CLASH_PROXY_URL if key else None,
             )
             _clients[key] = c
     return c
+
+
+async def _close_later(client: httpx.AsyncClient, delay: float = 30.0) -> None:
+    try:
+        await asyncio.sleep(delay)
+        if not client.is_closed:
+            await client.aclose()
+    except Exception:
+        pass
+
+
+async def _recycle_stream_client(use_clash: bool, failed_client: httpx.AsyncClient) -> None:
+    key = bool(use_clash and CLASH_PROXY_URL)
+    async with _clients_lock:
+        if _clients.get(key) is not failed_client:
+            return
+        _clients[key] = None
+    if not failed_client.is_closed:
+        asyncio.create_task(_close_later(failed_client))
 
 
 async def close_clients() -> None:
@@ -174,17 +193,43 @@ async def proxy_media_stream(tk: str, request: Request) -> Response:
     if range_hdr:
         req_headers["Range"] = range_hdr
 
-    client = await _get_stream_client(use_clash)
     upstream_method = "HEAD" if request.method == "HEAD" else "GET"
-    try:
-        req = client.build_request(upstream_method, target_url, headers=req_headers)
-        resp = await client.send(req, stream=True)
-    except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"上游连接失败: {exc}")
+    resp: Optional[httpx.Response] = None
+    last_exc: Optional[Exception] = None
+    for attempt in range(2):
+        client = await _get_stream_client(use_clash)
+        try:
+            req = client.build_request(upstream_method, target_url, headers=req_headers)
+            resp = await client.send(req, stream=True)
+            break
+        except Exception as exc:
+            last_exc = exc
+            logger.warning(
+                "Proxy stream attempt %d/2 failed (%s) host=%s clash=%s range=%s: %s",
+                attempt + 1,
+                type(exc).__name__,
+                parsed.hostname,
+                use_clash,
+                range_hdr or "-",
+                exc,
+            )
+            await _recycle_stream_client(use_clash, client)
+            if attempt == 0:
+                await asyncio.sleep(0.15)
+
+    if resp is None:
+        raise HTTPException(status_code=502, detail=f"上游连接失败: {type(last_exc).__name__}: {last_exc}")
 
     if resp.status_code >= 400:
         code = resp.status_code
         await resp.aclose()
+        logger.warning(
+            "Proxy stream upstream HTTP %d host=%s clash=%s range=%s",
+            code,
+            parsed.hostname,
+            use_clash,
+            range_hdr or "-",
+        )
         raise HTTPException(status_code=502, detail=f"上游返回 HTTP {code}")
 
     if request.method == "HEAD":
