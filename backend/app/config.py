@@ -26,6 +26,10 @@ ANIME_CACHE_DIR = Path(os.getenv("CINEMA_ANIME_CACHE_DIR", "/data/vamos-cinema/A
 ANIME_COVERS_DIR = DATA_DIR / "anime_covers"
 CLASH_PROXY_URL = os.getenv("CINEMA_CLASH_PROXY", "http://127.0.0.1:7890")
 ANIME_AUTO_CACHE_INTERVAL_SEC = int(os.getenv("CINEMA_ANIME_AUTO_CACHE_SEC", "7200"))
+ANIME_CACHE_MAX_GB = max(10, int(os.getenv("CINEMA_ANIME_CACHE_MAX_GB", "100")))
+ANIME_CACHE_TARGET_GB = max(5, min(ANIME_CACHE_MAX_GB - 5, int(os.getenv("CINEMA_ANIME_CACHE_TARGET_GB", "90"))))
+ANIME_CACHE_MAX_BYTES = ANIME_CACHE_MAX_GB * 1024 * 1024 * 1024
+ANIME_CACHE_TARGET_BYTES = ANIME_CACHE_TARGET_GB * 1024 * 1024 * 1024
 
 # Comic library directories: (path, label, is_private)
 COMIC_ROOTS: list[tuple[Path, str, bool]] = [

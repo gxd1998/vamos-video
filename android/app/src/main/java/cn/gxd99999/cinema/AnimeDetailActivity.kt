@@ -47,6 +47,7 @@ class AnimeDetailActivity : AppCompatActivity() {
     private var probeTotal: Int = 0
     private var activeSourceKey: String = ""
     private var activeRoadIdx: Int = 0
+    private var userPickedSource: Boolean = false
     private var lastCustomKeyword: String = ""
     private var includePrivateSources: Boolean = false
 
@@ -172,7 +173,7 @@ class AnimeDetailActivity : AppCompatActivity() {
     }
 
     private fun matchedSources(): List<AnimeProbedSource> =
-        probedSources.filter { it.matched && it.roads.isNotEmpty() }
+        probedSources.filter { it.matched && it.roads.isNotEmpty() }.sortedBy { it.priority }
 
     private fun activeSource(): AnimeProbedSource? =
         matchedSources().find { it.sourceKey == activeSourceKey } ?: matchedSources().firstOrNull()
@@ -347,6 +348,7 @@ class AnimeDetailActivity : AppCompatActivity() {
         probeTotal = 0
         activeSourceKey = ""
         activeRoadIdx = 0
+        userPickedSource = false
         renderSourceChips()
         tvSourceStatus.text = "正在并发探测可用播放源..."
 
@@ -373,9 +375,15 @@ class AnimeDetailActivity : AppCompatActivity() {
                             val matched = matchedSources()
                             if (src.matched && src.roads.isNotEmpty()) {
                                 val pref = detail?.preferredSourceKey.orEmpty()
-                                if (activeSourceKey.isBlank() || (pref.isNotBlank() && src.sourceKey == pref)) {
-                                    activeSourceKey = src.sourceKey
-                                    activeRoadIdx = 0
+                                if (!userPickedSource) {
+                                    val curObj = matched.find { it.sourceKey == activeSourceKey }
+                                    val curIsPref = pref.isNotBlank() && curObj?.sourceKey == pref
+                                    val srcIsPref = pref.isNotBlank() && src.sourceKey == pref
+                                    val higherPrio = curObj == null || src.priority < curObj.priority
+                                    if (srcIsPref || (!curIsPref && higherPrio)) {
+                                        activeSourceKey = src.sourceKey
+                                        activeRoadIdx = 0
+                                    }
                                 }
                                 renderSourceChips()
                                 if (detail?.episodes.isNullOrEmpty()) {
@@ -429,6 +437,7 @@ class AnimeDetailActivity : AppCompatActivity() {
                 lp.marginEnd = (8 * d).toInt()
                 layoutParams = lp
                 setOnClickListener {
+                    userPickedSource = true
                     activeSourceKey = src.sourceKey
                     activeRoadIdx = 0
                     renderSourceChips()

@@ -255,7 +255,8 @@ data class AnimeProbedSource(
     val matchedTitle: String,
     val matchedSource: String,
     val roads: List<AnimeSourceRoad>,
-    val error: String
+    val error: String,
+    val priority: Int = 100
 )
 
 data class AnimeDirectSearchGroup(
@@ -273,4 +274,13 @@ data class AnimeResolvedStream(
     val proxyUrl: String,
     val preferProxy: Boolean,
     val sourceKey: String
+)
+
+data class AnimeEpisodeCacheStatus(
+    val cached: Boolean,
+    val status: String,
+    val progressPct: Double,
+    val fileSize: Long,
+    val taskId: Int,
+    val autoCacheOnWatch: Boolean
 )

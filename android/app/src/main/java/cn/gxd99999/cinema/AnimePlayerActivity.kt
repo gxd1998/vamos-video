@@ -1,12 +1,14 @@
 package cn.gxd99999.cinema
 
 import android.app.AlertDialog
+import android.graphics.Color
 import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.view.KeyEvent
 import android.view.View
+import android.widget.ProgressBar
 import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
@@ -88,6 +90,7 @@ class AnimePlayerActivity : AppCompatActivity() {
     private lateinit var btnNext: TextView
     private lateinit var btnSpeed: TextView
     private lateinit var seekBar: SeekBar
+    private lateinit var cacheProgressBar: ProgressBar
     private lateinit var tvPos: TextView
     private lateinit var tvDur: TextView
 
@@ -104,7 +107,23 @@ class AnimePlayerActivity : AppCompatActivity() {
     private var usingProxy: Boolean = false
     private var pendingResumeMs: Long = 0L
 
+    // Server watch-cache state (blue bar beneath seekbar)
+    private var autoCacheOnWatch: Boolean = true
+    private var serverCacheStatus: String = "none"
+    private var serverCachePct: Double = 0.0
+    private var watchedPlayMs: Long = 0L
+    private var lastTickWallMs: Long = 0L
+    private var autoCacheTriggered: Boolean = false
+    private var cachePollingActive: Boolean = false
+
     private val hideHudRunnable = Runnable { setHudVisible(false) }
+    private val cachePollRunnable = object : Runnable {
+        override fun run() {
+            if (!cachePollingActive || isFinishing) return
+            fetchEpisodeCacheStatus(resolveSerial)
+            main.postDelayed(this, 2500L)
+        }
+    }
     private val tickRunnable = object : Runnable {
         override fun run() {
             updateProgressUi()
@@ -145,6 +164,7 @@ class AnimePlayerActivity : AppCompatActivity() {
         btnNext = findViewById(R.id.ap_btn_next)
         btnSpeed = findViewById(R.id.ap_btn_speed)
         seekBar = findViewById(R.id.ap_seek)
+        cacheProgressBar = findViewById(R.id.ap_cache_progress)
         tvPos = findViewById(R.id.ap_pos)
         tvDur = findViewById(R.id.ap_dur)
 
@@ -244,7 +264,7 @@ class AnimePlayerActivity : AppCompatActivity() {
         btnSpeed.setOnClickListener { showSpeedDialog() }
         findViewById<View>(R.id.ap_btn_eps).setOnClickListener { showEpisodesDialog() }
         findViewById<View>(R.id.ap_btn_source).setOnClickListener { showSourceDialog() }
-        btnCache.setOnClickListener { enqueueCurrentCache() }
+        btnCache.setOnClickListener { enqueueCurrentCache(silent = false) }
 
         seekBar.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
             override fun onStartTrackingTouch(sb: SeekBar?) {
@@ -282,19 +302,97 @@ class AnimePlayerActivity : AppCompatActivity() {
         return rd.episodes.getOrNull(idx)?.url ?: rd.episodes.firstOrNull()?.url.orEmpty()
     }
 
+    private fun stopCachePolling() {
+        cachePollingActive = false
+        main.removeCallbacks(cachePollRunnable)
+    }
+
+    private fun startCachePolling() {
+        if (cachePollingActive) return
+        cachePollingActive = true
+        main.removeCallbacks(cachePollRunnable)
+        main.postDelayed(cachePollRunnable, 2000L)
+    }
+
+    private fun renderCacheUi() {
+        val isLocal = resolvedStream?.mode == "local_cache"
+        val isDone = isLocal || serverCacheStatus == "done"
+        val isBusy = serverCacheStatus in listOf("pending", "resolving", "downloading")
+        val barVal = when {
+            isDone -> 1000
+            isBusy -> (serverCachePct.coerceIn(2.0, 100.0) * 10.0).toInt()
+            else -> 0
+        }
+        cacheProgressBar.progress = barVal
+
+        if (AnimePlaySession.subjectId <= 0 || isLocal) {
+            btnCache.visibility = View.GONE
+            return
+        }
+        btnCache.visibility = View.VISIBLE
+        when {
+            isDone -> {
+                btnCache.text = "✓ 已缓本地"
+                btnCache.setTextColor(Color.parseColor("#86EFAC"))
+            }
+            isBusy -> {
+                btnCache.text = "↓ 缓存 ${serverCachePct.toInt()}%"
+                btnCache.setTextColor(Color.parseColor("#7DD3FC"))
+            }
+            else -> {
+                btnCache.text = "↓ 缓存"
+                btnCache.setTextColor(Color.parseColor("#F3F4F6"))
+            }
+        }
+    }
+
+    private fun fetchEpisodeCacheStatus(expectedSerial: Int) {
+        val sid = AnimePlaySession.subjectId
+        val ep = currentEp() ?: return
+        if (sid <= 0) return
+        io.execute {
+            runCatching {
+                CinemaApi.getAnimeEpisodeCacheStatus(this, sid, ep.sort)
+            }.onSuccess { st ->
+                main.post {
+                    if (expectedSerial != resolveSerial || isFinishing) return@post
+                    autoCacheOnWatch = st.autoCacheOnWatch
+                    serverCacheStatus = if (st.cached) "done" else st.status
+                    serverCachePct = if (st.cached) 100.0 else st.progressPct
+                    renderCacheUi()
+                    if (st.cached) {
+                        stopCachePolling()
+                    } else if (serverCacheStatus in listOf("pending", "resolving", "downloading")) {
+                        startCachePolling()
+                    } else {
+                        stopCachePolling()
+                    }
+                }
+            }
+        }
+    }
+
     private fun resolveAndPlay(forceOnline: Boolean = false, bypassCache: Boolean = false) {
         val ep = currentEp() ?: return
         val serial = ++resolveSerial
+        stopCachePolling()
         resolvedStream = null
         usingProxy = false
         pendingResumeMs = if (!ep.completed && ep.positionSec > 5) (ep.positionSec * 1000.0).toLong() else 0L
+        serverCacheStatus = if (ep.cacheReady) "done" else "none"
+        serverCachePct = if (ep.cacheReady) 100.0 else 0.0
+        watchedPlayMs = 0L
+        lastTickWallMs = 0L
+        autoCacheTriggered = false
+        seekBar.secondaryProgress = 0
+        renderCacheUi()
+        fetchEpisodeCacheStatus(serial)
 
         tvTitle.text = AnimePlaySession.subjectTitle
         val epName = ep.nameCn.ifBlank { ep.name }
         tvSub.text = "第 ${ep.epLabel} 集" + if (epName.isNotBlank()) " · $epName" else ""
         btnPrev.visibility = if (currentIdx > 0) View.VISIBLE else View.GONE
         btnNext.visibility = if (currentIdx < AnimePlaySession.episodes.lastIndex) View.VISIBLE else View.GONE
-        btnCache.visibility = if (AnimePlaySession.subjectId > 0 && !ep.cacheReady) View.VISIBLE else View.GONE
 
         tvStatus.text = if (ep.cacheReady && !forceOnline) "正在加载服务器本地缓存..." else "正在嗅探播放源（首次约 2~6 秒）..."
         tvModeBadge.text = "解析中"
@@ -324,7 +422,10 @@ class AnimePlayerActivity : AppCompatActivity() {
                     if (res.mode == "local_cache") {
                         usingProxy = false
                         tvModeBadge.text = "本地缓存秒播"
-                        btnCache.visibility = View.GONE
+                        serverCacheStatus = "done"
+                        serverCachePct = 100.0
+                        stopCachePolling()
+                        renderCacheUi()
                         playResolvedUrl(CinemaApi.fullUrl(this, res.directUrl), false)
                     } else {
                         val useProxy = res.preferProxy || res.directUrl.isBlank()
@@ -365,11 +466,14 @@ class AnimePlayerActivity : AppCompatActivity() {
         resolveAndPlay()
     }
 
-    private fun enqueueCurrentCache() {
+    private fun enqueueCurrentCache(silent: Boolean = false) {
         val ep = currentEp() ?: return
         val sid = AnimePlaySession.subjectId
         if (sid <= 0) return
+        if (serverCacheStatus == "done" || serverCacheStatus in listOf("pending", "resolving", "downloading")) return
+        val serial = resolveSerial
         val epUrl = matchEpisodeUrl(ep.sort)
+        val durSec = (player?.duration?.takeIf { it > 0 && it != C.TIME_UNSET } ?: 0L) / 1000.0
         io.execute {
             try {
                 CinemaApi.enqueueAnimeCache(
@@ -379,14 +483,25 @@ class AnimePlayerActivity : AppCompatActivity() {
                     sourceKey = activeSourceKey,
                     epSort = ep.sort,
                     epTitle = ep.nameCn.ifBlank { ep.name.ifBlank { "第${ep.epLabel}集" } },
-                    episodeUrl = epUrl
+                    episodeUrl = epUrl,
+                    durationSec = durSec
                 )
                 main.post {
-                    btnCache.text = "已入队"
-                    Toast.makeText(this, "第 ${ep.epLabel} 集已加入服务器缓存", Toast.LENGTH_SHORT).show()
+                    if (serial != resolveSerial || isFinishing) return@post
+                    if (serverCacheStatus != "done") {
+                        serverCacheStatus = "downloading"
+                        if (serverCachePct < 2.0) serverCachePct = 2.0
+                    }
+                    renderCacheUi()
+                    startCachePolling()
+                    if (!silent) {
+                        Toast.makeText(this, "第 ${ep.epLabel} 集已加入服务器缓存", Toast.LENGTH_SHORT).show()
+                    }
                 }
             } catch (e: Exception) {
-                main.post { Toast.makeText(this, e.message, Toast.LENGTH_SHORT).show() }
+                if (!silent) {
+                    main.post { Toast.makeText(this, e.message, Toast.LENGTH_SHORT).show() }
+                }
             }
         }
     }
@@ -522,12 +637,35 @@ class AnimePlayerActivity : AppCompatActivity() {
         val exo = player ?: return
         val pos = exo.currentPosition.coerceAtLeast(0L)
         val dur = exo.duration.takeIf { it > 0 && it != C.TIME_UNSET } ?: 0L
+        val buf = exo.bufferedPosition.coerceAtLeast(0L)
         if (!userSeeking) {
             tvPos.text = TimeFmt.formatMs(pos)
             tvDur.text = TimeFmt.formatMs(dur)
-            if (dur > 0) seekBar.progress = ((pos * 1000L) / dur).toInt().coerceIn(0, 1000)
+            if (dur > 0) {
+                seekBar.progress = ((pos * 1000L) / dur).toInt().coerceIn(0, 1000)
+                seekBar.secondaryProgress = ((buf * 1000L) / dur).toInt().coerceIn(0, 1000)
+            }
         }
         val now = System.currentTimeMillis()
+        if (exo.isPlaying && resolvedStream != null && resolvedStream?.mode != "local_cache") {
+            if (lastTickWallMs > 0L) {
+                val dt = now - lastTickWallMs
+                if (dt in 1..2500L) watchedPlayMs += dt
+            }
+            lastTickWallMs = now
+            if (
+                !autoCacheTriggered &&
+                autoCacheOnWatch &&
+                watchedPlayMs >= 15_000L &&
+                serverCacheStatus == "none" &&
+                AnimePlaySession.subjectId > 0
+            ) {
+                autoCacheTriggered = true
+                enqueueCurrentCache(silent = true)
+            }
+        } else {
+            lastTickWallMs = 0L
+        }
         if (exo.isPlaying && pos > 5000L && now - lastSavedAt > 10_000L) {
             lastSavedAt = now
             saveProgress(false)
@@ -603,6 +741,7 @@ class AnimePlayerActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        stopCachePolling()
         main.removeCallbacks(tickRunnable)
         main.removeCallbacks(hideHudRunnable)
         player?.release()

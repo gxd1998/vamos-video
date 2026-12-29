@@ -325,6 +325,7 @@ def init_db() -> None:
                 file_size INTEGER NOT NULL DEFAULT 0,
                 error_msg TEXT NOT NULL DEFAULT '',
                 requested_by INTEGER NOT NULL DEFAULT 1,
+                last_accessed_at INTEGER NOT NULL DEFAULT 0,
                 created_at INTEGER NOT NULL DEFAULT 0,
                 updated_at INTEGER NOT NULL DEFAULT 0,
                 UNIQUE(subject_id, ep_sort)
@@ -353,6 +354,11 @@ def init_db() -> None:
         as_cols = [r["name"] for r in conn.execute("PRAGMA table_info(anime_sources)").fetchall()]
         if as_cols and "is_private" not in as_cols:
             conn.execute("ALTER TABLE anime_sources ADD COLUMN is_private INTEGER NOT NULL DEFAULT 0")
+
+        # Safe online migration for anime_cache_tasks.last_accessed_at (for LRU 100GB eviction)
+        ac_cols = [r["name"] for r in conn.execute("PRAGMA table_info(anime_cache_tasks)").fetchall()]
+        if ac_cols and "last_accessed_at" not in ac_cols:
+            conn.execute("ALTER TABLE anime_cache_tasks ADD COLUMN last_accessed_at INTEGER NOT NULL DEFAULT 0")
 
         # Safe online migration for single-user -> multi-user progress tables
         _migrate_progress_tables(conn)

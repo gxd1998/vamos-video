@@ -624,7 +624,8 @@ object CinemaApi {
         matchedTitle = s.optString("matched_title"),
         matchedSource = s.optString("matched_source"),
         roads = parseRoads(s.optJSONArray("roads")),
-        error = s.optString("error")
+        error = s.optString("error"),
+        priority = s.optInt("priority", 100)
     )
 
     private fun buildProbeQuery(keyword: String, includePrivate: Boolean, refresh: Boolean): String {
@@ -796,6 +797,22 @@ object CinemaApi {
         request(ctx, "/api/anime/progress", method = "POST", jsonBody = body)
     }
 
+    fun getAnimeEpisodeCacheStatus(
+        ctx: Context,
+        subjectId: Int,
+        epSort: Double
+    ): AnimeEpisodeCacheStatus {
+        val o = request(ctx, "/api/anime/cache/episode?subject_id=$subjectId&ep_sort=$epSort", readTimeoutMs = 10000)
+        return AnimeEpisodeCacheStatus(
+            cached = o.optBoolean("cached", false),
+            status = o.optString("status", "none"),
+            progressPct = o.optDouble("progress_pct", 0.0),
+            fileSize = o.optLong("file_size", 0L),
+            taskId = o.optInt("task_id", 0),
+            autoCacheOnWatch = o.optBoolean("auto_cache_on_watch", true)
+        )
+    }
+
     fun enqueueAnimeCache(
         ctx: Context,
         subjectId: Int,
@@ -803,12 +820,14 @@ object CinemaApi {
         sourceKey: String,
         epSort: Double,
         epTitle: String,
-        episodeUrl: String
+        episodeUrl: String,
+        durationSec: Double = 0.0
     ) {
         val epObj = JSONObject()
             .put("ep_sort", epSort)
             .put("ep_title", epTitle)
             .put("episode_url", episodeUrl)
+            .put("duration_sec", durationSec)
         val body = JSONObject()
             .put("subject_id", subjectId)
             .put("subject_title", subjectTitle)

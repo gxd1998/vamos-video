@@ -11,8 +11,9 @@
       playsinline
       autoplay
       @loadedmetadata="onLoadedMetadata"
+      @progress="onVideoProgress"
       @timeupdate="onTimeUpdate"
-      @play="playing = true"
+      @play="onPlay"
       @pause="onPause"
       @waiting="buffering = true"
       @playing="buffering = false"
@@ -53,11 +54,12 @@
         <button
           v-if="playMode !== 'local_cache'"
           class="hud-btn"
-          :disabled="cachingThis"
+          :class="{ 'hud-btn-cached': serverCacheStatus === 'done', 'hud-btn-caching': isServerCaching }"
+          :disabled="cachingThis || isServerCaching || serverCacheStatus === 'done'"
           @click="cacheCurrentEpisode"
-          title="将本集缓存到服务器 /data/vamos-cinema/AnimeFlow"
+          title="将本集缓存到服务器 /data/vamos-cinema/AnimeFlow（边看边缓满15秒也会自动触发）"
         >
-          {{ cachingThis ? '已加入缓存' : '↓ 缓存本集' }}
+          {{ cacheBtnLabel }}
         </button>
         <button class="hud-btn" @click="drawerOpen = !drawerOpen">
           {{ drawerOpen ? '收起选集' : '选集 / 换源' }}
@@ -157,9 +159,19 @@
     <div class="hud-bottom" :class="{ hidden: !controlsVisible && playing && !drawerOpen }">
       <div class="seek-row">
         <span class="time-txt">{{ formatTime(currentTime) }}</span>
-        <div class="seek-track" ref="seekTrackEl" @click="onSeekClick">
-          <div class="seek-fill" :style="{ width: progressPct + '%' }">
-            <div class="seek-thumb"></div>
+        <div class="seek-bars-col">
+          <div class="seek-track" ref="seekTrackEl" @click="onSeekClick">
+            <div class="seek-bg"></div>
+            <div class="seek-buffered" :style="{ width: bufferedPct + '%' }"></div>
+            <div class="seek-fill" :style="{ width: progressPct + '%' }">
+              <div class="seek-thumb"></div>
+            </div>
+          </div>
+          <div
+            class="cache-track"
+            :title="cacheBarTooltip"
+          >
+            <div class="cache-fill" :style="{ width: displayCacheBarPct + '%' }"></div>
           </div>
         </div>
         <span class="time-txt">{{ formatTime(totalDuration) }}</span>
@@ -237,6 +249,7 @@ const cachingThis = ref(false)
 
 const currentTime = ref(0)
 const totalDuration = ref(0)
+const bufferedPct = ref(0)
 const volume = ref(1)
 const muted = ref(false)
 const playbackRate = ref(1)
@@ -245,11 +258,20 @@ const resolvedInfo = ref(null)
 const playMode = ref('') // 'local_cache' | 'direct' | 'proxy'
 const usingProxy = ref(false)
 
+// Server-side watch-cache state (blue bar below seek track)
+const autoCacheOnWatch = ref(true)
+const serverCacheStatus = ref('none') // 'none' | 'pending' | 'resolving' | 'downloading' | 'done' | 'failed' | 'cancelled'
+const serverCachePct = ref(0)
+
 let hlsInstance = null
 let hideTimer = null
+let cachePollTimer = null
 let lastSavedAt = 0
 let pendingResumeSec = 0
 let resolveSerial = 0
+let watchedPlaySec = 0
+let lastPlayTickMs = 0
+let autoCacheTriggered = false
 
 const currentEp = computed(() => props.episodes[currentEpIdx.value] || props.episodes[0] || { sort: 1, ep_label: '1' })
 const matchedSources = computed(() => (props.probedSources || []).filter((s) => s.matched && s.roads?.length))
@@ -313,6 +335,27 @@ const modeLabel = computed(() => {
   return '在线解析'
 })
 const modeClass = computed(() => (playMode.value === 'local_cache' || playMode.value === 'direct' ? 'direct' : 'transcode'))
+const isServerCaching = computed(() => ['pending', 'resolving', 'downloading'].includes(serverCacheStatus.value))
+const displayCacheBarPct = computed(() => {
+  if (playMode.value === 'local_cache' || serverCacheStatus.value === 'done') return 100
+  if (isServerCaching.value) return Math.min(100, Math.max(2, Number(serverCachePct.value || 0)))
+  return 0
+})
+const cacheBtnLabel = computed(() => {
+  if (serverCacheStatus.value === 'done') return '✓ 已缓本地'
+  if (isServerCaching.value) return `↓ 缓存中 ${Math.round(serverCachePct.value || 0)}%`
+  if (cachingThis.value) return '加入中...'
+  return '↓ 缓存本集'
+})
+const cacheBarTooltip = computed(() => {
+  if (playMode.value === 'local_cache' || serverCacheStatus.value === 'done') {
+    return '本集已完整缓存到服务器 /data/vamos-cinema/AnimeFlow（100%）'
+  }
+  if (isServerCaching.value) {
+    return `服务器后台缓存中：${Math.round(serverCachePct.value || 0)}%（/data/vamos-cinema/AnimeFlow）`
+  }
+  return autoCacheOnWatch.value ? '正常播放满 15 秒后自动缓存到服务器' : '服务端缓存进度条'
+})
 const progressPct = computed(() => {
   if (!totalDuration.value) return 0
   return Math.min(100, Math.max(0, (currentTime.value / totalDuration.value) * 100))
@@ -396,9 +439,58 @@ function attachMediaUrl(url, isHls, allowFallbackToProxy) {
   }
 }
 
+function stopCachePolling() {
+  if (cachePollTimer) {
+    clearInterval(cachePollTimer)
+    cachePollTimer = null
+  }
+}
+
+async function fetchEpisodeCacheStatus(expectedSerial = resolveSerial) {
+  const sid = props.subject?.subject_id
+  const ep = currentEp.value
+  if (!sid || ep?.sort == null) return
+  try {
+    const res = await apiFetch(
+      `/api/anime/cache/episode?subject_id=${encodeURIComponent(sid)}&ep_sort=${encodeURIComponent(ep.sort)}`
+    )
+    if (expectedSerial !== resolveSerial) return
+    autoCacheOnWatch.value = res.auto_cache_on_watch !== false
+    serverCacheStatus.value = res.cached ? 'done' : (res.status || 'none')
+    serverCachePct.value = res.cached ? 100 : Number(res.progress_pct || 0)
+    if (res.cached) {
+      if (ep.cache) {
+        ep.cache.ready = true
+        ep.cache.status = 'done'
+        ep.cache.progress_pct = 100
+      } else {
+        ep.cache = { ready: true, status: 'done', progress_pct: 100 }
+      }
+      stopCachePolling()
+      emit('cached-enqueued')
+    } else if (['pending', 'resolving', 'downloading'].includes(serverCacheStatus.value)) {
+      startCachePolling(expectedSerial)
+    } else {
+      stopCachePolling()
+    }
+  } catch {}
+}
+
+function startCachePolling(expectedSerial = resolveSerial) {
+  if (cachePollTimer) return
+  cachePollTimer = setInterval(() => {
+    if (expectedSerial !== resolveSerial) {
+      stopCachePolling()
+      return
+    }
+    fetchEpisodeCacheStatus(expectedSerial)
+  }, 2000)
+}
+
 async function resolveAndPlay(opts = {}) {
   const serial = ++resolveSerial
   const ep = currentEp.value
+  stopCachePolling()
   destroyHls()
   errorMsg.value = ''
   resolving.value = true
@@ -406,7 +498,15 @@ async function resolveAndPlay(opts = {}) {
   cachingThis.value = false
   currentTime.value = 0
   totalDuration.value = 0
+  bufferedPct.value = 0
   resolvedInfo.value = null
+  serverCacheStatus.value = ep.cache?.ready ? 'done' : 'none'
+  serverCachePct.value = ep.cache?.ready ? 100 : 0
+  watchedPlaySec = 0
+  lastPlayTickMs = 0
+  autoCacheTriggered = false
+
+  fetchEpisodeCacheStatus(serial)
 
   const prog = ep.progress || {}
   pendingResumeSec = !prog.completed && prog.position_sec > 5 ? Number(prog.position_sec) : 0
@@ -440,6 +540,9 @@ async function resolveAndPlay(opts = {}) {
     if (res.mode === 'local_cache') {
       playMode.value = 'local_cache'
       usingProxy.value = false
+      serverCacheStatus.value = 'done'
+      serverCachePct.value = 100
+      stopCachePolling()
       statusText.value = '缓冲本地缓存...'
       attachMediaUrl(res.direct_url, false, false)
       return
@@ -486,14 +589,17 @@ function switchEpisode(idx) {
   resolveAndPlay()
 }
 
-async function cacheCurrentEpisode() {
-  cachingThis.value = true
+async function enqueueCurrentEpisodeCache({ silent = false } = {}) {
+  const serial = resolveSerial
   const ep = currentEp.value
+  const sid = props.subject?.subject_id
+  if (!sid || !ep) return
+  if (!silent) cachingThis.value = true
   try {
     await apiFetch('/api/anime/cache/enqueue', {
       method: 'POST',
       body: JSON.stringify({
-        subject_id: props.subject.subject_id,
+        subject_id: sid,
         subject_title: props.subject.title,
         source_key: activeSourceKey.value,
         episodes: [
@@ -501,16 +607,58 @@ async function cacheCurrentEpisode() {
             ep_sort: ep.sort,
             ep_title: ep.name_cn || ep.name || `第${ep.ep_label}集`,
             episode_url: getCurrentEpisodeSourceUrl(),
+            duration_sec: totalDuration.value || 0,
           },
         ],
       }),
     })
-    emit('toast', `第 ${ep.ep_label} 集已加入服务器缓存队列`)
+    if (serial !== resolveSerial) return
+    if (serverCacheStatus.value !== 'done') {
+      serverCacheStatus.value = 'downloading'
+      if (serverCachePct.value < 2) serverCachePct.value = 2
+    }
+    startCachePolling(serial)
+    if (!silent) {
+      emit('toast', `第 ${ep.ep_label} 集已加入服务器缓存队列`)
+    }
     emit('cached-enqueued')
   } catch (e) {
+    if (!silent) emit('toast', e.message)
+  } finally {
     cachingThis.value = false
-    emit('toast', e.message)
   }
+}
+
+function cacheCurrentEpisode() {
+  enqueueCurrentEpisodeCache({ silent: false })
+}
+
+function updateBufferedPct() {
+  const v = videoEl.value
+  if (!v || !totalDuration.value || !v.buffered || !v.buffered.length) return
+  try {
+    const cur = v.currentTime || 0
+    let end = 0
+    for (let i = 0; i < v.buffered.length; i++) {
+      const s = v.buffered.start(i)
+      const e = v.buffered.end(i)
+      if (cur >= s - 1 && cur <= e + 1) {
+        end = Math.max(end, e)
+      } else if (e > end) {
+        end = e
+      }
+    }
+    bufferedPct.value = Math.min(100, Math.max(0, (end / totalDuration.value) * 100))
+  } catch {}
+}
+
+function onVideoProgress() {
+  updateBufferedPct()
+}
+
+function onPlay() {
+  playing.value = true
+  lastPlayTickMs = Date.now()
 }
 
 function onLoadedMetadata() {
@@ -533,7 +681,30 @@ function onTimeUpdate() {
   if (Number.isFinite(v.duration) && v.duration > 0) {
     totalDuration.value = v.duration
   }
+  updateBufferedPct()
+
   const now = Date.now()
+  if (playing.value && !v.paused && playMode.value !== 'local_cache') {
+    if (lastPlayTickMs > 0) {
+      const dt = (now - lastPlayTickMs) / 1000
+      if (dt > 0 && dt < 3) watchedPlaySec += dt
+    }
+    lastPlayTickMs = now
+    if (
+      !autoCacheTriggered &&
+      autoCacheOnWatch.value &&
+      watchedPlaySec >= 15 &&
+      serverCacheStatus.value === 'none' &&
+      props.subject?.subject_id > 0 &&
+      getCurrentEpisodeSourceUrl()
+    ) {
+      autoCacheTriggered = true
+      enqueueCurrentEpisodeCache({ silent: true })
+    }
+  } else {
+    lastPlayTickMs = 0
+  }
+
   if (now - lastSavedAt > 10000 && currentTime.value > 5) {
     lastSavedAt = now
     saveProgress(false)
@@ -542,6 +713,7 @@ function onTimeUpdate() {
 
 function onPause() {
   playing.value = false
+  lastPlayTickMs = 0
   saveProgress(true)
 }
 
@@ -695,6 +867,7 @@ onBeforeUnmount(() => {
   window.removeEventListener('keydown', onKeyDown)
   document.removeEventListener('fullscreenchange', onFsChange)
   clearTimeout(hideTimer)
+  stopCachePolling()
   destroyHls()
 })
 </script>
@@ -796,6 +969,16 @@ onBeforeUnmount(() => {
   border-color: transparent;
   font-weight: 700;
 }
+.hud-btn-caching {
+  background: rgba(56, 189, 248, 0.18);
+  border-color: rgba(56, 189, 248, 0.45);
+  color: #7dd3fc;
+}
+.hud-btn-cached {
+  background: rgba(86, 194, 136, 0.2);
+  border-color: rgba(86, 194, 136, 0.45);
+  color: #86efac;
+}
 .hud-select {
   background: rgba(20, 24, 34, 0.88);
   border: 1px solid rgba(255, 255, 255, 0.18);
@@ -833,28 +1016,44 @@ onBeforeUnmount(() => {
   color: #e5e7eb;
   min-width: 44px;
 }
-.seek-track {
+.seek-bars-col {
   flex: 1;
-  height: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.seek-track {
+  position: relative;
+  width: 100%;
+  height: 16px;
   display: flex;
   align-items: center;
   cursor: pointer;
+}
+.seek-bg {
+  position: absolute;
+  left: 0;
+  right: 0;
+  height: 5px;
+  background: rgba(255, 255, 255, 0.22);
+  border-radius: 99px;
+  pointer-events: none;
+}
+.seek-buffered {
+  position: absolute;
+  left: 0;
+  height: 5px;
+  background: rgba(255, 255, 255, 0.42);
+  border-radius: 99px;
+  pointer-events: none;
+  transition: width 0.25s linear;
 }
 .seek-fill {
   height: 5px;
   background: var(--accent);
   border-radius: 99px;
   position: relative;
-}
-.seek-track::before {
-  content: '';
-  position: absolute;
-  left: 76px;
-  right: 76px;
-  height: 5px;
-  background: rgba(255, 255, 255, 0.22);
-  border-radius: 99px;
-  pointer-events: none;
+  z-index: 2;
 }
 .seek-thumb {
   position: absolute;
@@ -865,6 +1064,20 @@ onBeforeUnmount(() => {
   height: 13px;
   border-radius: 50%;
   background: #fff;
+}
+.cache-track {
+  width: 100%;
+  height: 3px;
+  background: rgba(56, 189, 248, 0.14);
+  border-radius: 99px;
+  overflow: hidden;
+}
+.cache-fill {
+  height: 100%;
+  background: linear-gradient(90deg, #0ea5e9, #38bdf8);
+  border-radius: 99px;
+  box-shadow: 0 0 6px rgba(56, 189, 248, 0.55);
+  transition: width 0.35s ease;
 }
 .ctrl-row {
   display: flex;

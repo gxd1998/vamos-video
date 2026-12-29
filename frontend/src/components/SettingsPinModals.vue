@@ -55,7 +55,21 @@
           <h4>服务端状态</h4>
           <div class="kv"><span>当前账号</span><span>{{ currentUser?.display_name }} ({{ currentUser?.is_admin ? '管理员' : '成员' }})</span></div>
           <div class="kv"><span>媒体目录</span><code>{{ serverSettings.media_root }}</code></div>
-          <div class="kv"><span>番剧缓存目录</span><code>{{ serverSettings.anime_cache_dir || '/data/vamos-cinema/AnimeFlow' }}</code></div>
+          <div class="kv">
+            <span>番剧缓存目录</span>
+            <code>{{ serverSettings.anime_cache_dir || '/data/vamos-cinema/AnimeFlow' }}（上限 {{ serverSettings.anime_cache_max_gb || 100 }} GB）</code>
+          </div>
+          <div v-if="currentUser?.is_admin" class="kv">
+            <span>边看边自动缓存</span>
+            <label class="chk">
+              <input
+                type="checkbox"
+                :checked="serverSettings.anime_auto_cache_on_watch !== false"
+                @change="toggleAutoCacheOnWatch($event.target.checked)"
+              />
+              播放满 15 秒自动缓存，超 {{ serverSettings.anime_cache_max_gb || 100 }}G 自动清最早
+            </label>
+          </div>
           <div class="kv"><span>Clash 代理</span><code>{{ serverSettings.clash_proxy || '未配置' }}</code></div>
           <div class="kv">
             <span>硬件转码引擎</span>
@@ -283,6 +297,21 @@ async function submitPin() {
     err.value = e.message
   } finally {
     busy.value = false
+  }
+}
+
+async function toggleAutoCacheOnWatch(val) {
+  err.value = ''
+  msg.value = ''
+  try {
+    await apiFetch('/api/settings', {
+      method: 'PUT',
+      body: JSON.stringify({ anime_auto_cache_on_watch: Boolean(val) }),
+    })
+    serverSettings.value.anime_auto_cache_on_watch = Boolean(val)
+    msg.value = val ? '已开启边看边自动缓存' : '已关闭边看边自动缓存'
+  } catch (e) {
+    err.value = e.message
   }
 }
 

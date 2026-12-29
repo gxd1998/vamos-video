@@ -9,14 +9,122 @@ import time
 from pathlib import Path
 from typing import Any, Optional
 
-from ..config import ANIME_CACHE_DIR, CLASH_PROXY_URL
-from ..db import db_session
+from ..config import (
+    ANIME_CACHE_DIR,
+    ANIME_CACHE_MAX_BYTES,
+    ANIME_CACHE_MAX_GB,
+    ANIME_CACHE_TARGET_BYTES,
+    ANIME_CACHE_TARGET_GB,
+    CLASH_PROXY_URL,
+)
+from ..db import db_session, get_setting
 from . import bangumi, rules
 from .sniffer import get_captured_playlist, sniffer
 
 logger = logging.getLogger("vamos.anime.downloader")
 
 MAX_CONCURRENT_DOWNLOADS = 2
+
+
+def is_auto_cache_on_watch_enabled() -> bool:
+    with db_session() as conn:
+        return get_setting(conn, "anime_auto_cache_on_watch", "1") != "0"
+
+
+def touch_cache_task_access(task_id: int) -> None:
+    try:
+        with db_session() as conn:
+            conn.execute(
+                "UPDATE anime_cache_tasks SET last_accessed_at = ? WHERE id = ?",
+                (int(time.time()), int(task_id)),
+            )
+    except Exception:
+        pass
+
+
+def enforce_cache_quota(exclude_task_id: Optional[int] = None) -> dict[str, Any]:
+    """If ANIME_CACHE_DIR exceeds ANIME_CACHE_MAX_BYTES (100GB), evict oldest cached files (LRU) down to TARGET (90GB)."""
+    ANIME_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    now = int(time.time())
+    disk_files: list[tuple[Path, int, int]] = []
+    total_bytes = 0
+    for root, _, files in os.walk(ANIME_CACHE_DIR):
+        for fn in files:
+            if not fn.endswith(".mp4") or fn.endswith(".part.mp4"):
+                continue
+            fp = Path(root) / fn
+            try:
+                st = fp.stat()
+                total_bytes += st.st_size
+                disk_files.append((fp.resolve(), int(st.st_size), int(st.st_mtime)))
+            except OSError:
+                pass
+
+    if total_bytes <= ANIME_CACHE_MAX_BYTES:
+        return {"evicted": 0, "freed_bytes": 0, "remaining_bytes": total_bytes}
+
+    with db_session() as conn:
+        rows = conn.execute("SELECT id, status, file_path, last_accessed_at, updated_at, created_at FROM anime_cache_tasks").fetchall()
+    by_path: dict[str, dict[str, Any]] = {}
+    for r in rows:
+        if r["file_path"]:
+            try:
+                by_path[str(Path(r["file_path"]).resolve())] = dict(r)
+            except Exception:
+                pass
+
+    # Build eviction candidates sorted strictly oldest-first (Option B: uniform LRU across manual & auto caches)
+    candidates: list[tuple[int, Path, int, Optional[int]]] = []
+    for fp, size, mtime in disk_files:
+        row = by_path.get(str(fp))
+        tid = int(row["id"]) if row else None
+        if exclude_task_id is not None and tid == int(exclude_task_id):
+            continue
+        if row and row["status"] in ("pending", "resolving", "downloading"):
+            continue
+        eff_ts = mtime
+        if row:
+            eff_ts = max(int(row.get("last_accessed_at") or 0), int(row.get("updated_at") or 0), int(row.get("created_at") or 0), mtime)
+        # Protect files actively touched within the last 10 minutes
+        if now - eff_ts < 600:
+            continue
+        candidates.append((eff_ts, fp, size, tid))
+
+    candidates.sort(key=lambda x: x[0])
+
+    evicted = 0
+    freed = 0
+    deleted_tids: list[int] = []
+    for _ts, fp, size, tid in candidates:
+        if total_bytes <= ANIME_CACHE_TARGET_BYTES:
+            break
+        try:
+            if fp.is_file():
+                fp.unlink()
+            parent = fp.parent
+            if parent != ANIME_CACHE_DIR and parent.is_dir() and not any(parent.iterdir()):
+                parent.rmdir()
+            total_bytes -= size
+            freed += size
+            evicted += 1
+            if tid is not None:
+                deleted_tids.append(tid)
+        except OSError as exc:
+            logger.warning("Cache quota eviction failed for %s: %s", fp, exc)
+
+    if deleted_tids:
+        with db_session() as conn:
+            conn.executemany("DELETE FROM anime_cache_tasks WHERE id = ?", [(t,) for t in deleted_tids])
+
+    if evicted:
+        logger.info(
+            "AnimeFlow cache quota enforced (>%dGB): evicted %d oldest files, freed %.2f GB, remaining %.2f GB",
+            ANIME_CACHE_MAX_GB,
+            evicted,
+            freed / (1024 ** 3),
+            total_bytes / (1024 ** 3),
+        )
+    return {"evicted": evicted, "freed_bytes": freed, "remaining_bytes": total_bytes}
 
 
 def _safe_folder_name(title: str, subject_id: int) -> str:
@@ -76,7 +184,7 @@ def get_cache_disk_stats() -> dict[str, Any]:
     file_count = 0
     for root, _, files in os.walk(ANIME_CACHE_DIR):
         for fn in files:
-            if fn.endswith(".mp4"):
+            if fn.endswith(".mp4") and not fn.endswith(".part.mp4"):
                 fp = Path(root) / fn
                 try:
                     total_bytes += fp.stat().st_size
@@ -94,6 +202,10 @@ def get_cache_disk_stats() -> dict[str, Any]:
         "cache_dir": str(ANIME_CACHE_DIR),
         "cached_bytes": total_bytes,
         "cached_files": file_count,
+        "max_bytes": ANIME_CACHE_MAX_BYTES,
+        "max_gb": ANIME_CACHE_MAX_GB,
+        "target_gb": ANIME_CACHE_TARGET_GB,
+        "auto_cache_on_watch": is_auto_cache_on_watch_enabled(),
         "disk_free_bytes": disk_free,
         "disk_total_bytes": disk_total,
     }
@@ -124,6 +236,8 @@ class AnimeCacheManager:
             self._queue.put_nowait(int(r["id"]))
         for i in range(MAX_CONCURRENT_DOWNLOADS):
             self._workers.append(asyncio.create_task(self._worker_loop(i)))
+        # Opportunistically enforce 100GB quota on startup in background
+        asyncio.create_task(asyncio.to_thread(enforce_cache_quota))
         logger.info("AnimeCacheManager started (%d workers, %d queued)", MAX_CONCURRENT_DOWNLOADS, len(pending))
 
     async def stop(self) -> None:
@@ -148,6 +262,7 @@ class AnimeCacheManager:
         source_key: str = "",
         requested_by: int = 1,
         episode_url: str = "",
+        duration_sec: float = 0.0,
     ) -> dict[str, Any]:
         now = int(time.time())
         with db_session() as conn:
@@ -158,27 +273,30 @@ class AnimeCacheManager:
             if existing:
                 tid = int(existing["id"])
                 if existing["status"] == "done" and existing["file_path"] and Path(existing["file_path"]).is_file():
+                    conn.execute("UPDATE anime_cache_tasks SET last_accessed_at=? WHERE id=?", (now, tid))
                     return dict(existing)
                 if existing["status"] in ("pending", "resolving", "downloading"):
+                    if duration_sec > 30:
+                        self._hint_durations[tid] = float(duration_sec)
                     return dict(existing)
                 conn.execute(
                     """
                     UPDATE anime_cache_tasks
                     SET subject_title=?, ep_title=?, source_key=?, status='pending',
-                        progress_pct=0, error_msg='', requested_by=?, updated_at=?
+                        progress_pct=0, error_msg='', requested_by=?, last_accessed_at=?, updated_at=?
                     WHERE id=?
                     """,
-                    (subject_title, ep_title, source_key, requested_by, now, tid),
+                    (subject_title, ep_title, source_key, requested_by, now, now, tid),
                 )
             else:
                 cur = conn.execute(
                     """
                     INSERT INTO anime_cache_tasks(
                         subject_id, subject_title, ep_sort, ep_title, source_key,
-                        status, progress_pct, requested_by, created_at, updated_at
-                    ) VALUES(?, ?, ?, ?, ?, 'pending', 0, ?, ?, ?)
+                        status, progress_pct, requested_by, last_accessed_at, created_at, updated_at
+                    ) VALUES(?, ?, ?, ?, ?, 'pending', 0, ?, ?, ?, ?)
                     """,
-                    (subject_id, subject_title, float(ep_sort), ep_title, source_key, requested_by, now, now),
+                    (subject_id, subject_title, float(ep_sort), ep_title, source_key, requested_by, now, now, now),
                 )
                 tid = int(cur.lastrowid)
             row = conn.execute("SELECT * FROM anime_cache_tasks WHERE id = ?", (tid,)).fetchone()
@@ -186,10 +304,13 @@ class AnimeCacheManager:
         self._cancelled_ids.discard(tid)
         if episode_url:
             self._hint_urls[tid] = episode_url
+        if duration_sec > 30:
+            self._hint_durations[tid] = float(duration_sec)
         self._queue.put_nowait(tid)
         return dict(row)
 
     _hint_urls: dict[int, str] = {}
+    _hint_durations: dict[int, float] = {}
 
     def cancel_task(self, task_id: int) -> None:
         self._cancelled_ids.add(task_id)
@@ -384,8 +505,10 @@ class AnimeCacheManager:
             str(tmp_path),
         ])
 
-        # Estimate target duration (~24 min default for anime) for progress bar
-        est_dur_sec = 24 * 60.0
+        # Use player-supplied real duration if available, else estimate 24 min default for anime
+        est_dur_sec = self._hint_durations.pop(task_id, 0.0)
+        if est_dur_sec <= 30.0:
+            est_dur_sec = 24 * 60.0
         try:
             proc = await asyncio.create_subprocess_exec(
                 *cmd,
@@ -405,8 +528,8 @@ class AnimeCacheManager:
                     try:
                         us = int(line.split("=", 1)[1])
                         sec = us / 1_000_000.0
-                        if time.time() - last_upd >= 2.0 and sec > 0:
-                            pct = min(96.0, round(5.0 + (sec / est_dur_sec) * 90.0, 1))
+                        if time.time() - last_upd >= 1.2 and sec > 0:
+                            pct = min(98.0, round(5.0 + (sec / est_dur_sec) * 92.0, 1))
                             self._update_task(task_id, progress_pct=pct)
                             last_upd = time.time()
                     except ValueError:
@@ -430,9 +553,11 @@ class AnimeCacheManager:
                 progress_pct=100.0,
                 file_path=str(final_path),
                 file_size=size,
+                last_accessed_at=int(time.time()),
                 error_msg="",
             )
             logger.info("Cached anime %s %s -> %s (%.1f MB)", task["subject_title"], _format_ep_code(float(task["ep_sort"])), final_path, size / 1048576)
+            await asyncio.to_thread(enforce_cache_quota, task_id)
         finally:
             self._running_procs.pop(task_id, None)
             if tmp_m3u8 and tmp_m3u8.exists():
@@ -480,6 +605,7 @@ class AnimeCacheManager:
                 logger.warning("Auto-cache check failed for subject %d: %s", sid, exc)
         if enqueued:
             logger.info("Auto-cache check enqueued %d new episodes", enqueued)
+        await asyncio.to_thread(enforce_cache_quota)
         return enqueued
 
 

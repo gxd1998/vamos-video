@@ -246,7 +246,7 @@
           <strong>存储目录：</strong><code>{{ cacheStats.cache_dir || '/data/vamos-cinema/AnimeFlow' }}</code>
         </div>
         <div class="section-sub">
-          已缓存 {{ cacheStats.cached_files || 0 }} 集（{{ formatBytes(cacheStats.cached_bytes) }}） · 磁盘剩余 {{ formatBytes(cacheStats.disk_free_bytes) }}
+          已缓存 {{ cacheStats.cached_files || 0 }} 集（{{ formatBytes(cacheStats.cached_bytes) }} / {{ cacheStats.max_gb || 100 }} GB 上限，超限自动清最早） · 磁盘剩余 {{ formatBytes(cacheStats.disk_free_bytes) }}
         </div>
         <button class="btn" @click="loadCacheTasks">↻ 刷新</button>
       </div>

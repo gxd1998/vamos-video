@@ -25,6 +25,7 @@ from .comics import get_comic_scan_status, read_comic_page, scan_comics_library,
 from .config import (
     ANIME_AUTO_CACHE_INTERVAL_SEC,
     ANIME_CACHE_DIR,
+    ANIME_CACHE_MAX_GB,
     CLASH_PROXY_URL,
     COMIC_AUTO_SCAN_INTERVAL_SEC,
     COMIC_ROOTS,
@@ -463,6 +464,7 @@ class ChangePinBody(BaseModel):
 
 class SettingsBody(BaseModel):
     tmdb_api_key: Optional[str] = None
+    anime_auto_cache_on_watch: Optional[bool] = None
 
 
 @app.post("/api/private/unlock")
@@ -499,6 +501,7 @@ def api_change_pin(body: ChangePinBody, user: dict[str, Any] = Depends(require_a
 def api_get_settings(user: dict[str, Any] = Depends(get_current_user)):
     with db_session() as conn:
         tmdb_key = get_setting(conn, "tmdb_api_key", "")
+        auto_cache_watch = get_setting(conn, "anime_auto_cache_on_watch", "1") != "0"
     return {
         "has_tmdb_key": bool(tmdb_key),
         "hw_accel": get_hw_accel_mode(),
@@ -506,6 +509,8 @@ def api_get_settings(user: dict[str, Any] = Depends(get_current_user)):
         "vaapi": check_vaapi_available(),
         "media_root": str(MEDIA_ROOT),
         "anime_cache_dir": str(ANIME_CACHE_DIR),
+        "anime_cache_max_gb": ANIME_CACHE_MAX_GB,
+        "anime_auto_cache_on_watch": auto_cache_watch,
         "clash_proxy": CLASH_PROXY_URL,
     }
 
@@ -515,6 +520,8 @@ def api_update_settings(body: SettingsBody, user: dict[str, Any] = Depends(requi
     with db_session() as conn:
         if body.tmdb_api_key is not None:
             set_setting(conn, "tmdb_api_key", body.tmdb_api_key.strip())
+        if body.anime_auto_cache_on_watch is not None:
+            set_setting(conn, "anime_auto_cache_on_watch", "1" if body.anime_auto_cache_on_watch else "0")
     return {"ok": True}
 
 

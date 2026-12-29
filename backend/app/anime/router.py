@@ -15,7 +15,14 @@ from ..db import db_session
 from ..media_utils import guess_video_mime, iter_file_range
 from ..security import SESSION_COOKIE_NAME, get_user_by_session_token, is_private_unlocked
 from . import bangumi, proxy, rules
-from .downloader import cache_manager, get_cache_disk_stats, get_cached_task_for_episode, list_cache_tasks
+from .downloader import (
+    cache_manager,
+    get_cache_disk_stats,
+    get_cached_task_for_episode,
+    is_auto_cache_on_watch_enabled,
+    list_cache_tasks,
+    touch_cache_task_access,
+)
 from .sniffer import sniffer
 
 logger = logging.getLogger("vamos.anime.router")
@@ -802,6 +809,7 @@ async def api_anime_resolve(
     if not body.force_online and body.subject_id is not None and body.ep_sort is not None:
         cached = get_cached_task_for_episode(body.subject_id, body.ep_sort)
         if cached and cached["status"] == "done":
+            touch_cache_task_access(int(cached["id"]))
             return {
                 "mode": "local_cache",
                 "is_hls": False,
@@ -858,6 +866,7 @@ class EnqueueCacheItem(BaseModel):
     ep_sort: float
     ep_title: str = ""
     episode_url: str = ""
+    duration_sec: float = 0.0
 
 
 class EnqueueCacheBody(BaseModel):
@@ -865,6 +874,36 @@ class EnqueueCacheBody(BaseModel):
     subject_title: str
     source_key: str = ""
     episodes: list[EnqueueCacheItem]
+
+
+@router.get("/cache/episode")
+def api_anime_cache_episode_status(
+    subject_id: int = Query(...),
+    ep_sort: float = Query(...),
+    user: dict[str, Any] = Depends(get_current_user),
+):
+    auto_on = is_auto_cache_on_watch_enabled()
+    task = get_cached_task_for_episode(subject_id, ep_sort)
+    if not task:
+        return {
+            "cached": False,
+            "status": "none",
+            "progress_pct": 0.0,
+            "file_size": 0,
+            "task_id": 0,
+            "source_key": "",
+            "auto_cache_on_watch": auto_on,
+        }
+    is_done = task["status"] == "done" and bool(task.get("file_path")) and Path(task["file_path"]).is_file()
+    return {
+        "cached": is_done,
+        "status": "done" if is_done else task["status"],
+        "progress_pct": 100.0 if is_done else float(task.get("progress_pct") or 0.0),
+        "file_size": int(task.get("file_size") or 0),
+        "task_id": int(task["id"]),
+        "source_key": task.get("source_key") or "",
+        "auto_cache_on_watch": auto_on,
+    }
 
 
 @router.get("/cache/tasks")
@@ -895,6 +934,7 @@ def api_anime_cache_enqueue(
             source_key=body.source_key,
             requested_by=user["id"],
             episode_url=ep.episode_url,
+            duration_sec=ep.duration_sec,
         )
         tasks.append(t)
     return {"ok": True, "count": len(tasks), "tasks": tasks}
@@ -942,6 +982,7 @@ async def api_anime_cache_stream(
     video_path = Path(row["file_path"]).resolve()
     if not video_path.is_file() or not str(video_path).startswith(str(ANIME_CACHE_DIR.resolve())):
         raise HTTPException(status_code=404, detail="磁盘上找不到该缓存文件")
+    touch_cache_task_access(task_id)
 
     file_size = (await asyncio.to_thread(video_path.stat)).st_size
     mime = guess_video_mime(video_path)
