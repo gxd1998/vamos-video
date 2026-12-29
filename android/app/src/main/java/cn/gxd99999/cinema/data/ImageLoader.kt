@@ -61,6 +61,10 @@ object ImageLoader {
             val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
                 connectTimeout = 7000
                 readTimeout = 10000
+                val auth = Prefs.getAuthToken(ctx)
+                if (auth.isNotBlank()) {
+                    setRequestProperty("Authorization", "Bearer $auth")
+                }
                 if (Prefs.privateToken.isNotBlank()) {
                     setRequestProperty("X-Private-Token", Prefs.privateToken)
                 }

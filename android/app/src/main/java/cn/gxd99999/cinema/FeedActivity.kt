@@ -159,6 +159,10 @@ class FeedActivity : AppCompatActivity() {
             .inflate(R.layout.view_feed_player, null, false) as PlayerView
 
         val headers = mutableMapOf<String, String>()
+        val authToken = Prefs.getAuthToken(this)
+        if (authToken.isNotBlank()) {
+            headers["Authorization"] = "Bearer $authToken"
+        }
         if (Prefs.privateToken.isNotBlank()) {
             headers["X-Private-Token"] = Prefs.privateToken
         }
@@ -354,6 +358,10 @@ class FeedActivity : AppCompatActivity() {
 
             val params = mutableListOf("quality=$currentQuality")
             if (startSec > 0.5) params.add(String.format(Locale.US, "start=%.2f", startSec))
+            val authTk = Prefs.getAuthToken(this)
+            if (authTk.isNotBlank()) {
+                params.add("at=${URLEncoder.encode(authTk, "UTF-8")}")
+            }
             if (Prefs.privateToken.isNotBlank()) {
                 params.add("pt=${URLEncoder.encode(Prefs.privateToken, "UTF-8")}")
             }
@@ -368,6 +376,9 @@ class FeedActivity : AppCompatActivity() {
                     val baseVtt = "${Prefs.getServerUrl(this)}/api/subtitle/${entry.fileId}/${chosenSub.key}.vtt"
                     val sp = mutableListOf<String>()
                     if (startSec > 0.5) sp.add(String.format(Locale.US, "offset=%.2f", startSec))
+                    if (authTk.isNotBlank()) {
+                        sp.add("at=${URLEncoder.encode(authTk, "UTF-8")}")
+                    }
                     if (Prefs.privateToken.isNotBlank()) {
                         sp.add("pt=${URLEncoder.encode(Prefs.privateToken, "UTF-8")}")
                     }

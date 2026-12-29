@@ -23,6 +23,7 @@ import androidx.recyclerview.widget.GridLayoutManager
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import androidx.swiperefreshlayout.widget.SwipeRefreshLayout
+import cn.gxd99999.cinema.data.AuthRequiredException
 import cn.gxd99999.cinema.data.CinemaApi
 import cn.gxd99999.cinema.data.ContinueItem
 import cn.gxd99999.cinema.data.LibraryInfo
@@ -49,6 +50,7 @@ class MainActivity : AppCompatActivity() {
     private var continueAdapter: ContinueAdapter? = null
 
     private var searchRunnable: Runnable? = null
+    private var loginDialogShowing: Boolean = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -76,7 +78,11 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
-        loadAllData()
+        if (Prefs.getAuthToken(this).isBlank()) {
+            showLoginDialog()
+        } else {
+            loadAllData()
+        }
     }
 
     private fun setupPhoneUi() {
@@ -105,8 +111,8 @@ class MainActivity : AppCompatActivity() {
         findViewById<View>(R.id.tab_phone_comics).setOnClickListener {
             startActivity(Intent(this, ComicShelfActivity::class.java))
         }
-        findViewById<View>(R.id.tab_phone_livetv).setOnClickListener {
-            startActivity(Intent(this, LiveTvActivity::class.java))
+        findViewById<View>(R.id.tab_phone_anime).setOnClickListener {
+            startActivity(Intent(this, AnimeActivity::class.java))
         }
 
         val etSearch = findViewById<EditText>(R.id.et_phone_search)
@@ -127,11 +133,11 @@ class MainActivity : AppCompatActivity() {
         gridAdapter = MediaGridAdapter(isTv = true) { openDetail(it.id) }
         rvGrid.adapter = gridAdapter
 
-        val tvLive = findViewById<TextView>(R.id.tv_nav_livetv)
-        tvLive.setOnClickListener { startActivity(Intent(this, LiveTvActivity::class.java)) }
-        tvLive.setOnFocusChangeListener { v, hasFocus ->
+        val tvAnime = findViewById<TextView>(R.id.tv_nav_anime)
+        tvAnime.setOnClickListener { startActivity(Intent(this, AnimeActivity::class.java)) }
+        tvAnime.setOnFocusChangeListener { v, hasFocus ->
             (v as TextView).setTextColor(
-                if (hasFocus) Color.parseColor("#090B10") else Color.parseColor("#9AA4B8")
+                if (hasFocus) Color.parseColor("#090B10") else Color.parseColor("#E5A93C")
             )
         }
         val tvNet = findViewById<TextView>(R.id.tv_nav_net)
@@ -157,11 +163,17 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun loadAllData() {
+        if (Prefs.getAuthToken(this).isBlank()) {
+            showLoginDialog()
+            return
+        }
         if (!tvMode) {
             findViewById<SwipeRefreshLayout>(R.id.swipe_refresh)?.isRefreshing = true
         }
         io.execute {
             try {
+                // Refresh current user role & permissions silently
+                runCatching { CinemaApi.fetchMe(this) }
                 val (unlocked, libs) = CinemaApi.getLibraries(this)
                 if (!unlocked && Prefs.isPrivateUnlocked()) {
                     Prefs.lockPrivate()
@@ -176,6 +188,12 @@ class MainActivity : AppCompatActivity() {
                     mediaList = items
                     renderAll(null)
                 }
+            } catch (authEx: AuthRequiredException) {
+                main.post {
+                    if (!tvMode) findViewById<SwipeRefreshLayout>(R.id.swipe_refresh)?.isRefreshing = false
+                    Prefs.clearAuth(this)
+                    showLoginDialog(authEx.message)
+                }
             } catch (e: Exception) {
                 main.post {
                     val curLabel = Prefs.getNetModeLabel(this)
@@ -187,12 +205,18 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun loadItemsOnly() {
+        if (Prefs.getAuthToken(this).isBlank()) return
         io.execute {
             try {
                 val items = CinemaApi.getItems(this, library = resolveLibParam(), query = searchQuery)
                 main.post {
                     mediaList = items
                     renderGridAndError(null)
+                }
+            } catch (authEx: AuthRequiredException) {
+                main.post {
+                    Prefs.clearAuth(this)
+                    showLoginDialog(authEx.message)
                 }
             } catch (e: Exception) {
                 main.post { renderGridAndError("加载失败：${e.message}") }
@@ -221,18 +245,12 @@ class MainActivity : AppCompatActivity() {
                 if (mode == "wan") Color.parseColor("#7DD3FC") else Color.parseColor("#E5A93C")
             )
             val btnLock = findViewById<TextView>(R.id.btn_phone_lock)
+            btnLock.visibility = if (Prefs.canAccessPrivate(this)) View.VISIBLE else View.GONE
             btnLock.text = if (Prefs.isPrivateUnlocked()) "🔓 上锁" else "🔒 私密"
             renderPhoneChips()
             renderPhoneContinue()
         } else {
-            val tvLive = findViewById<TextView>(R.id.tv_nav_livetv)
-        tvLive.setOnClickListener { startActivity(Intent(this, LiveTvActivity::class.java)) }
-        tvLive.setOnFocusChangeListener { v, hasFocus ->
-            (v as TextView).setTextColor(
-                if (hasFocus) Color.parseColor("#090B10") else Color.parseColor("#9AA4B8")
-            )
-        }
-        val tvNet = findViewById<TextView>(R.id.tv_nav_net)
+            val tvNet = findViewById<TextView>(R.id.tv_nav_net)
             val mode = Prefs.getNetMode(this)
             tvNet.text = when (mode) {
                 "wan" -> "🌐  外网模式"
@@ -388,7 +406,98 @@ class MainActivity : AppCompatActivity() {
         )
     }
 
+    // ---------- Multi-User Login Dialog ----------
+
+    private fun showLoginDialog(notice: String? = null) {
+        if (loginDialogShowing || isFinishing) return
+        loginDialogShowing = true
+
+        val d = resources.displayMetrics.density
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding((20 * d).toInt(), (14 * d).toInt(), (20 * d).toInt(), (8 * d).toInt())
+        }
+        val tvAddr = TextView(this).apply {
+            text = "当前服务器（${Prefs.getNetModeLabel(this@MainActivity)}）：${Prefs.getServerUrl(this@MainActivity)}"
+            textSize = 12f
+            setTextColor(Color.parseColor("#9AA4B8"))
+            setPadding(0, 0, 0, (10 * d).toInt())
+        }
+        val etUser = EditText(this).apply {
+            hint = "用户名（如 vamos）"
+            setText(Prefs.getAuthUsername(this@MainActivity))
+            setTextColor(Color.WHITE)
+            setHintTextColor(Color.GRAY)
+            inputType = InputType.TYPE_CLASS_TEXT
+        }
+        val etPass = EditText(this).apply {
+            hint = "密码"
+            setTextColor(Color.WHITE)
+            setHintTextColor(Color.GRAY)
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+        }
+        val tvErr = TextView(this).apply {
+            textSize = 12f
+            setTextColor(Color.parseColor("#F5B4B4"))
+            text = notice ?: ""
+            visibility = if (notice.isNullOrBlank()) View.GONE else View.VISIBLE
+            setPadding(0, (8 * d).toInt(), 0, 0)
+        }
+        box.addView(tvAddr)
+        box.addView(etUser)
+        box.addView(etPass)
+        box.addView(tvErr)
+
+        val dlg = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle("登录方隅影院")
+            .setView(box)
+            .setCancelable(false)
+            .setNeutralButton("切换内/外网", null)
+            .setPositiveButton("登录", null)
+            .create()
+
+        dlg.setOnDismissListener { loginDialogShowing = false }
+        dlg.show()
+
+        dlg.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener {
+            Prefs.toggleLanWan(this)
+            tvAddr.text = "当前服务器（${Prefs.getNetModeLabel(this)}）：${Prefs.getServerUrl(this)}"
+        }
+        dlg.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener { btn ->
+            val u = etUser.text.toString().trim()
+            val p = etPass.text.toString()
+            if (u.isEmpty() || p.isEmpty()) {
+                tvErr.text = "请输入用户名和密码"
+                tvErr.visibility = View.VISIBLE
+                return@setOnClickListener
+            }
+            btn.isEnabled = false
+            tvErr.text = "正在登录..."
+            tvErr.visibility = View.VISIBLE
+            io.execute {
+                try {
+                    val user = CinemaApi.login(this, u, p)
+                    main.post {
+                        dlg.dismiss()
+                        Toast.makeText(this, "欢迎回来，${user.displayName}", Toast.LENGTH_SHORT).show()
+                        loadAllData()
+                    }
+                } catch (e: Exception) {
+                    main.post {
+                        btn.isEnabled = true
+                        tvErr.text = "登录失败：${e.message}"
+                        tvErr.visibility = View.VISIBLE
+                    }
+                }
+            }
+        }
+    }
+
     private fun onPrivateToggle() {
+        if (!Prefs.canAccessPrivate(this)) {
+            Toast.makeText(this, "当前账号无权访问私密片库", Toast.LENGTH_SHORT).show()
+            return
+        }
         if (Prefs.isPrivateUnlocked()) {
             Prefs.lockPrivate()
             if (activeLib == "fc2" || activeLib == "jaav") activeLib = "all"
@@ -401,7 +510,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun showPinDialog() {
         val input = EditText(this).apply {
-            hint = "请输入 PIN 码（默认 1234）"
+            hint = "请输入 PIN 码"
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
             setTextColor(Color.WHITE)
             setHintTextColor(Color.GRAY)
@@ -446,49 +555,59 @@ class MainActivity : AppCompatActivity() {
             else -> "自动识别（当前：${if (tvMode) "电视" else "手机"}）"
         }
         val wanQLabel = Prefs.qualityLabel(Prefs.getWanQuality(this))
-        val items = arrayOf(
-            "🏠 内网直连：${Prefs.getLanUrl(this)}" + if (mode == "lan") "  ✓" else "",
-            "🌐 外网反代：${Prefs.getWanUrl(this)}" + if (mode == "wan") "  ✓" else "",
-            "外网默认画质：$wanQLabel（内网始终原画）",
-            "Tailscale 直连：${Prefs.DEFAULT_TAILSCALE_URL}" + if (currentUrl == Prefs.DEFAULT_TAILSCALE_URL) "  ✓" else "",
-            "自定义服务器地址（当前：$currentUrl）",
-            "界面模式：$uiModeLabel",
-            if (Prefs.isPrivateUnlocked()) "🔒 重新锁定私密片库" else "🔑 解锁私密片库 (PIN)",
-            "↻ 触发服务器增量扫描"
+        val dispName = Prefs.getAuthDisplayName(this).ifBlank { "未登录" }
+
+        val actions = mutableListOf<Pair<String, () -> Unit>>()
+        actions.add(
+            ("🏠 内网直连：${Prefs.getLanUrl(this)}" + if (mode == "lan") "  ✓" else "") to {
+                Prefs.setNetMode(this, "lan")
+                Toast.makeText(this, "已切换到内网直连（默认原画）", Toast.LENGTH_SHORT).show()
+                loadAllData()
+            }
         )
-        AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-            .setTitle("方隅影院 · 设置")
-            .setItems(items) { _, which ->
-                when (which) {
-                    0 -> {
-                        Prefs.setNetMode(this, "lan")
-                        Toast.makeText(this, "已切换到内网直连（默认原画）", Toast.LENGTH_SHORT).show()
-                        loadAllData()
+        actions.add(
+            ("🌐 外网反代：${Prefs.getWanUrl(this)}" + if (mode == "wan") "  ✓" else "") to {
+                Prefs.setNetMode(this, "wan")
+                Toast.makeText(this, "已切换到外网反代（默认 $wanQLabel 省流）", Toast.LENGTH_SHORT).show()
+                loadAllData()
+            }
+        )
+        actions.add("外网默认画质：$wanQLabel（内网始终原画）" to { showWanQualityDialog() })
+        actions.add(
+            ("自定义服务器地址（当前：$currentUrl）") to { showCustomUrlDialog() }
+        )
+        actions.add("界面模式：$uiModeLabel" to { showUiModeDialog() })
+        if (Prefs.canAccessPrivate(this)) {
+            actions.add(
+                (if (Prefs.isPrivateUnlocked()) "🔒 重新锁定私密片库" else "🔑 解锁私密片库 (PIN)") to { onPrivateToggle() }
+            )
+        }
+        if (Prefs.isAdmin(this)) {
+            actions.add(
+                "↻ 触发服务器增量扫描" to {
+                    io.execute {
+                        runCatching { CinemaApi.triggerScan(this) }
+                        main.post { Toast.makeText(this, "已通知服务器增量扫描媒体库", Toast.LENGTH_SHORT).show() }
                     }
-                    1 -> {
-                        Prefs.setNetMode(this, "wan")
-                        Toast.makeText(this, "已切换到外网反代（默认 $wanQLabel 省流）", Toast.LENGTH_SHORT).show()
-                        loadAllData()
-                    }
-                    2 -> showWanQualityDialog()
-                    3 -> {
-                        Prefs.setCustomUrl(this, Prefs.DEFAULT_TAILSCALE_URL)
-                        Toast.makeText(this, "已切换到 Tailscale 地址", Toast.LENGTH_SHORT).show()
-                        loadAllData()
-                    }
-                    4 -> showCustomUrlDialog()
-                    5 -> showUiModeDialog()
-                    6 -> onPrivateToggle()
-                    7 -> {
-                        io.execute {
-                            runCatching { CinemaApi.triggerScan(this) }
-                            main.post {
-                                Toast.makeText(this, "已通知服务器增量扫描媒体库", Toast.LENGTH_SHORT).show()
-                            }
-                        }
+                }
+            )
+        }
+        actions.add(
+            "👤 退出当前账号（$dispName）" to {
+                io.execute {
+                    CinemaApi.logout(this)
+                    main.post {
+                        Toast.makeText(this, "已退出登录", Toast.LENGTH_SHORT).show()
+                        showLoginDialog()
                     }
                 }
             }
+        )
+
+        val labels = actions.map { it.first }.toTypedArray()
+        AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle("方隅影院 · 设置（$dispName）")
+            .setItems(labels) { _, which -> actions[which].second.invoke() }
             .setNegativeButton("关闭", null)
             .show()
     }
@@ -530,14 +649,6 @@ class MainActivity : AppCompatActivity() {
                     loadAllData()
                 }
             }
-            .show()
-    }
-
-    private fun showLiveTvComingSoonDialog() {
-        AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-            .setTitle("📺 电视直播（已预留模块）")
-            .setMessage("这里已为你预留 IPTV 直播入口，后续接入标准 M3U 直播源即可直接观看央视 CCTV、河南卫视及各省卫视，并支持电视遥控器上下键换台。")
-            .setPositiveButton("知道了", null)
             .show()
     }
 

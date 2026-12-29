@@ -10,6 +10,8 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
 
+class AuthRequiredException(message: String = "请先登录") : RuntimeException(message)
+
 object CinemaApi {
 
     private fun request(
@@ -17,15 +19,20 @@ object CinemaApi {
         path: String,
         method: String = "GET",
         jsonBody: JSONObject? = null,
-        baseOverride: String? = null
+        baseOverride: String? = null,
+        readTimeoutMs: Int = 20000
     ): JSONObject {
         val base = (baseOverride ?: Prefs.getServerUrl(ctx)).trimEnd('/')
         val url = URL("$base$path")
         val conn = (url.openConnection() as HttpURLConnection).apply {
             requestMethod = method
-            connectTimeout = 8000
-            readTimeout = 15000
+            connectTimeout = 10000
+            readTimeout = readTimeoutMs
             setRequestProperty("Accept", "application/json")
+            val authToken = Prefs.getAuthToken(ctx)
+            if (authToken.isNotBlank()) {
+                setRequestProperty("Authorization", "Bearer $authToken")
+            }
             if (Prefs.privateToken.isNotBlank()) {
                 setRequestProperty("X-Private-Token", Prefs.privateToken)
             }
@@ -43,6 +50,10 @@ object CinemaApi {
             val code = conn.responseCode
             val stream = if (code in 200..299) conn.inputStream else (conn.errorStream ?: conn.inputStream)
             val text = BufferedReader(InputStreamReader(stream, Charsets.UTF_8)).use { it.readText() }
+            if (code == 401) {
+                val detail = runCatching { JSONObject(text).optString("detail") }.getOrDefault("")
+                throw AuthRequiredException(detail.ifBlank { "登录已过期，请重新登录" })
+            }
             if (code !in 200..299) {
                 val detail = runCatching { JSONObject(text).optString("detail") }.getOrDefault("")
                 throw RuntimeException(detail.ifBlank { "HTTP $code" })
@@ -52,6 +63,41 @@ object CinemaApi {
             conn.disconnect()
         }
     }
+
+    // ---------- Auth ----------
+
+    fun login(ctx: Context, username: String, password: String): AuthUser {
+        val body = JSONObject().put("username", username).put("password", password)
+        val res = request(ctx, "/api/auth/login", method = "POST", jsonBody = body)
+        val token = res.optString("token")
+        val uObj = res.getJSONObject("user")
+        val user = parseUser(uObj)
+        Prefs.saveAuthSession(ctx, user, token)
+        return user
+    }
+
+    fun fetchMe(ctx: Context): AuthUser {
+        val res = request(ctx, "/api/auth/me")
+        val user = parseUser(res.getJSONObject("user"))
+        Prefs.saveAuthSession(ctx, user, null)
+        return user
+    }
+
+    fun logout(ctx: Context) {
+        runCatching { request(ctx, "/api/auth/logout", method = "POST") }
+        Prefs.clearAuth(ctx)
+    }
+
+    private fun parseUser(o: JSONObject): AuthUser = AuthUser(
+        id = o.optInt("id"),
+        username = o.optString("username"),
+        displayName = o.optString("display_name", o.optString("username")),
+        role = o.optString("role", "member"),
+        isAdmin = o.optBoolean("is_admin", false),
+        canAccessPrivate = o.optBoolean("can_access_private", false)
+    )
+
+    // ---------- Health, Libraries & Local Media ----------
 
     fun checkHealth(ctx: Context, baseOverride: String? = null): Boolean {
         val obj = request(ctx, "/api/health", baseOverride = baseOverride)
@@ -269,6 +315,8 @@ object CinemaApi {
         request(ctx, "/api/scan", method = "POST")
     }
 
+    // ---------- Comics ----------
+
     fun getComicBuckets(ctx: Context): ComicBucketsResp {
         val obj = request(ctx, "/api/comics/buckets")
         val unlocked = obj.optBoolean("unlocked", false)
@@ -277,13 +325,7 @@ object CinemaApi {
             val out = mutableListOf<ComicBucket>()
             for (i in 0 until arr.length()) {
                 val o = arr.getJSONObject(i)
-                out.add(
-                    ComicBucket(
-                        key = o.optString("key"),
-                        label = o.optString("label"),
-                        count = o.optInt("count", 0)
-                    )
-                )
+                out.add(ComicBucket(o.optString("key"), o.optString("label"), o.optInt("count", 0)))
             }
             return out
         }
@@ -306,15 +348,9 @@ object CinemaApi {
         pageSize: Int = 20
     ): ComicPageResp {
         val sb = StringBuilder("/api/comics?sort=${URLEncoder.encode(sort, "UTF-8")}&page=$page&page_size=$pageSize")
-        if (query.isNotBlank()) {
-            sb.append("&q=${URLEncoder.encode(query.trim(), "UTF-8")}")
-        }
-        if (bucketType.isNotBlank()) {
-            sb.append("&bucket_type=${URLEncoder.encode(bucketType, "UTF-8")}")
-        }
-        if (bucketKey.isNotBlank()) {
-            sb.append("&bucket_key=${URLEncoder.encode(bucketKey, "UTF-8")}")
-        }
+        if (query.isNotBlank()) sb.append("&q=${URLEncoder.encode(query.trim(), "UTF-8")}")
+        if (bucketType.isNotBlank()) sb.append("&bucket_type=${URLEncoder.encode(bucketType, "UTF-8")}")
+        if (bucketKey.isNotBlank()) sb.append("&bucket_key=${URLEncoder.encode(bucketKey, "UTF-8")}")
         val obj = request(ctx, sb.toString())
         val unlocked = obj.optBoolean("unlocked", false)
         val arr = obj.optJSONArray("items") ?: JSONArray()
@@ -351,12 +387,7 @@ object CinemaApi {
     }
 
     fun saveComicProgress(ctx: Context, comicId: Int, pageIndex: Int) {
-        request(
-            ctx,
-            "/api/comics/$comicId/progress",
-            method = "POST",
-            jsonBody = JSONObject().put("page_index", pageIndex)
-        )
+        request(ctx, "/api/comics/$comicId/progress", method = "POST", jsonBody = JSONObject().put("page_index", pageIndex))
     }
 
     fun getComicChapters(ctx: Context, comicId: Int): ComicChaptersResp {
@@ -400,40 +431,341 @@ object CinemaApi {
         )
     }
 
-    fun getLiveChannels(ctx: Context): List<LiveChannel> {
-        val obj = request(ctx, "/api/live/channels")
-        val arr = obj.optJSONArray("channels") ?: JSONArray()
-        val list = mutableListOf<LiveChannel>()
+    // ---------- Online Anime (AnimeFlow Hub) ----------
+
+    private fun parseAnimeCard(o: JSONObject): AnimeSubjectCard {
+        val score = if (o.isNull("score")) null else o.optDouble("score").takeIf { it > 0 }
+        val rank = if (o.isNull("rank")) null else o.optInt("rank").takeIf { it > 0 }
+        val air = o.optString("air_date")
+        val eps = o.optInt("total_episodes", 0)
+        val badge = when {
+            o.optBoolean("followed", false) -> "♥ 已追"
+            score != null -> "★ $score"
+            rank != null -> "#$rank"
+            else -> ""
+        }
+        val sub = buildList {
+            if (air.isNotBlank()) add(air)
+            if (eps > 0) add("共 ${eps} 集")
+        }.joinToString(" · ")
+        return AnimeSubjectCard(
+            subjectId = o.optInt("subject_id"),
+            title = o.optString("title"),
+            titleCn = o.optString("title_cn"),
+            originalTitle = o.optString("original_title"),
+            coverUrl = o.optString("cover_url"),
+            score = score,
+            rank = rank,
+            airDate = air,
+            totalEpisodes = eps,
+            followed = o.optBoolean("followed", false),
+            subtitle = sub.ifBlank { o.optString("original_title") },
+            badge = badge
+        )
+    }
+
+    fun getAnimeCalendar(ctx: Context): List<AnimeCalendarDay> {
+        val obj = request(ctx, "/api/anime/calendar", readTimeoutMs = 25000)
+        val daysArr = obj.optJSONArray("days") ?: JSONArray()
+        val out = mutableListOf<AnimeCalendarDay>()
+        for (i in 0 until daysArr.length()) {
+            val d = daysArr.getJSONObject(i)
+            val arr = d.optJSONArray("items") ?: JSONArray()
+            val items = mutableListOf<AnimeSubjectCard>()
+            for (j in 0 until arr.length()) items.add(parseAnimeCard(arr.getJSONObject(j)))
+            out.add(AnimeCalendarDay(d.optInt("weekday"), d.optString("cn"), items))
+        }
+        return out
+    }
+
+    fun getAnimeFollows(ctx: Context): List<AnimeSubjectCard> {
+        val obj = request(ctx, "/api/anime/follows")
+        val arr = obj.optJSONArray("items") ?: JSONArray()
+        val out = mutableListOf<AnimeSubjectCard>()
         for (i in 0 until arr.length()) {
             val o = arr.getJSONObject(i)
-            val sArr = o.optJSONArray("sources") ?: JSONArray()
-            val sources = mutableListOf<String>()
-            for (j in 0 until sArr.length()) {
-                val u = sArr.optString(j)
-                if (u.isNotBlank()) sources.add(u)
+            val prog = o.optJSONObject("progress")
+            val cached = o.optInt("cached_count", 0)
+            val autoCache = o.optBoolean("auto_cache", false)
+            val sub = if (prog != null) {
+                val epS = prog.optDouble("ep_sort", 1.0)
+                val epTxt = if (epS % 1.0 == 0.0) epS.toInt().toString() else epS.toString()
+                "看到第 ${epTxt} 集 · ${prog.optDouble("percent", 0.0).toInt()}%"
+            } else {
+                "尚未观看"
             }
-            list.add(
-                LiveChannel(
-                    id = o.optInt("id"),
-                    tvgId = o.optString("tvg_id"),
-                    name = o.optString("name"),
-                    group = o.optString("group"),
-                    logo = o.optString("logo"),
-                    sources = sources
+            val badge = when {
+                cached > 0 -> "本地 ${cached}集"
+                autoCache -> "⚡自动缓存"
+                else -> "♥ 在追"
+            }
+            out.add(
+                AnimeSubjectCard(
+                    subjectId = o.optInt("subject_id"),
+                    title = o.optString("title"),
+                    titleCn = o.optString("title_cn"),
+                    originalTitle = "",
+                    coverUrl = o.optString("cover_url"),
+                    score = null,
+                    rank = null,
+                    airDate = "",
+                    totalEpisodes = o.optInt("total_episodes", 0),
+                    followed = true,
+                    subtitle = sub,
+                    badge = badge
                 )
             )
         }
-        return list
+        return out
     }
+
+    fun getAnimeTrending(ctx: Context, sort: String = "heat", page: Int = 1): List<AnimeSubjectCard> {
+        val obj = request(ctx, "/api/anime/trending?sort=${URLEncoder.encode(sort, "UTF-8")}&page=$page&limit=24", readTimeoutMs = 25000)
+        val arr = obj.optJSONArray("items") ?: JSONArray()
+        val out = mutableListOf<AnimeSubjectCard>()
+        for (i in 0 until arr.length()) out.add(parseAnimeCard(arr.getJSONObject(i)))
+        return out
+    }
+
+    fun searchAnimeBangumi(ctx: Context, query: String, page: Int = 1): List<AnimeSubjectCard> {
+        val obj = request(ctx, "/api/anime/search?q=${URLEncoder.encode(query.trim(), "UTF-8")}&page=$page&limit=24", readTimeoutMs = 25000)
+        val arr = obj.optJSONArray("items") ?: JSONArray()
+        val out = mutableListOf<AnimeSubjectCard>()
+        for (i in 0 until arr.length()) out.add(parseAnimeCard(arr.getJSONObject(i)))
+        return out
+    }
+
+    fun searchAnimeDirectSources(ctx: Context, query: String): List<AnimeDirectSearchGroup> {
+        val obj = request(ctx, "/api/anime/source-search?q=${URLEncoder.encode(query.trim(), "UTF-8")}", readTimeoutMs = 35000)
+        val arr = obj.optJSONArray("results") ?: JSONArray()
+        val out = mutableListOf<AnimeDirectSearchGroup>()
+        for (i in 0 until arr.length()) {
+            val o = arr.getJSONObject(i)
+            val iArr = o.optJSONArray("items") ?: JSONArray()
+            val items = mutableListOf<Pair<String, String>>()
+            for (j in 0 until iArr.length()) {
+                val it = iArr.getJSONObject(j)
+                items.add(it.optString("name") to it.optString("source"))
+            }
+            out.add(
+                AnimeDirectSearchGroup(
+                    sourceKey = o.optString("source_key"),
+                    sourceName = o.optString("source_name"),
+                    isPrivate = o.optBoolean("is_private", false),
+                    items = items,
+                    error = o.optString("error")
+                )
+            )
+        }
+        return out
+    }
+
+    fun getAnimeSourceChapters(ctx: Context, sourceKey: String, sourceVal: String): List<AnimeSourceRoad> {
+        val path = "/api/anime/source-chapters?source_key=${URLEncoder.encode(sourceKey, "UTF-8")}&source_val=${URLEncoder.encode(sourceVal, "UTF-8")}"
+        val obj = request(ctx, path, readTimeoutMs = 25000)
+        return parseRoads(obj.optJSONArray("roads"))
+    }
+
+    fun getAnimeSubjectDetail(ctx: Context, subjectId: Int): AnimeSubjectDetail {
+        val o = request(ctx, "/api/anime/subject/$subjectId", readTimeoutMs = 25000)
+        val epsArr = o.optJSONArray("episodes") ?: JSONArray()
+        val eps = mutableListOf<AnimeEpisodeInfo>()
+        for (i in 0 until epsArr.length()) {
+            val e = epsArr.getJSONObject(i)
+            val p = e.optJSONObject("progress")
+            val c = e.optJSONObject("cache")
+            eps.add(
+                AnimeEpisodeInfo(
+                    epId = e.optInt("ep_id", 0),
+                    sort = e.optDouble("sort", (i + 1).toDouble()),
+                    epLabel = e.optString("ep_label", "${i + 1}"),
+                    name = e.optString("name"),
+                    nameCn = e.optString("name_cn"),
+                    airdate = e.optString("airdate"),
+                    positionSec = p?.optDouble("position_sec", 0.0) ?: 0.0,
+                    durationSec = p?.optDouble("duration_sec", 0.0) ?: 0.0,
+                    percent = p?.optDouble("percent", 0.0) ?: 0.0,
+                    completed = p?.optBoolean("completed", false) ?: false,
+                    cacheReady = c?.optBoolean("ready", false) ?: false,
+                    cacheStatus = c?.optString("status", "") ?: "",
+                    cacheProgressPct = c?.optDouble("progress_pct", 0.0) ?: 0.0
+                )
+            )
+        }
+        val follow = o.optJSONObject("follow")
+        val tagsArr = o.optJSONArray("tags") ?: JSONArray()
+        val tags = mutableListOf<String>()
+        for (i in 0 until tagsArr.length()) tags.add(tagsArr.optString(i))
+
+        return AnimeSubjectDetail(
+            subjectId = o.optInt("subject_id", subjectId),
+            title = o.optString("title"),
+            titleCn = o.optString("title_cn"),
+            originalTitle = o.optString("original_title"),
+            coverUrl = o.optString("cover_url"),
+            score = if (o.isNull("score")) null else o.optDouble("score").takeIf { it > 0 },
+            rank = if (o.isNull("rank")) null else o.optInt("rank").takeIf { it > 0 },
+            airDate = o.optString("air_date"),
+            totalEpisodes = o.optInt("total_episodes", eps.size),
+            summary = o.optString("summary"),
+            tags = tags,
+            episodes = eps,
+            resumeEpSort = o.optDouble("resume_ep_sort", eps.firstOrNull()?.sort ?: 1.0),
+            followed = follow?.optBoolean("followed", false) ?: false,
+            autoCache = follow?.optBoolean("auto_cache", false) ?: false,
+            preferredSourceKey = follow?.optString("preferred_source_key", "") ?: ""
+        )
+    }
+
+    fun probeAnimeSubjectSources(ctx: Context, subjectId: Int, keyword: String = ""): List<AnimeProbedSource> {
+        val qs = if (keyword.isNotBlank()) "?keyword=${URLEncoder.encode(keyword.trim(), "UTF-8")}" else ""
+        val o = request(ctx, "/api/anime/subject/$subjectId/sources$qs", readTimeoutMs = 35000)
+        val arr = o.optJSONArray("sources") ?: JSONArray()
+        val out = mutableListOf<AnimeProbedSource>()
+        for (i in 0 until arr.length()) {
+            val s = arr.getJSONObject(i)
+            out.add(
+                AnimeProbedSource(
+                    sourceKey = s.optString("source_key"),
+                    sourceName = s.optString("source_name"),
+                    matched = s.optBoolean("matched", false),
+                    matchedTitle = s.optString("matched_title"),
+                    matchedSource = s.optString("matched_source"),
+                    roads = parseRoads(s.optJSONArray("roads")),
+                    error = s.optString("error")
+                )
+            )
+        }
+        return out
+    }
+
+    private fun parseRoads(arr: JSONArray?): List<AnimeSourceRoad> {
+        if (arr == null) return emptyList()
+        val roads = mutableListOf<AnimeSourceRoad>()
+        for (i in 0 until arr.length()) {
+            val r = arr.getJSONObject(i)
+            val eArr = r.optJSONArray("episodes") ?: JSONArray()
+            val eps = mutableListOf<AnimeSourceEp>()
+            for (j in 0 until eArr.length()) {
+                val e = eArr.getJSONObject(j)
+                eps.add(AnimeSourceEp(e.optString("name"), e.optString("url")))
+            }
+            if (eps.isNotEmpty()) roads.add(AnimeSourceRoad(r.optString("name", "线路 ${i + 1}"), eps))
+        }
+        return roads
+    }
+
+    fun resolveAnimeStream(
+        ctx: Context,
+        subjectId: Int?,
+        epSort: Double?,
+        sourceKey: String,
+        episodeUrl: String,
+        forceOnline: Boolean = false,
+        bypassCache: Boolean = false
+    ): AnimeResolvedStream {
+        val body = JSONObject()
+            .put("source_key", sourceKey)
+            .put("episode_url", episodeUrl)
+            .put("force_online", forceOnline)
+            .put("bypass_cache", bypassCache)
+        if (subjectId != null && subjectId > 0) body.put("subject_id", subjectId)
+        if (epSort != null) body.put("ep_sort", epSort)
+        val res = request(ctx, "/api/anime/resolve", method = "POST", jsonBody = body, readTimeoutMs = 30000)
+        return AnimeResolvedStream(
+            mode = res.optString("mode", "proxy"),
+            isHls = res.optBoolean("is_hls", true),
+            directUrl = res.optString("direct_url"),
+            proxyUrl = res.optString("proxy_url"),
+            preferProxy = res.optBoolean("prefer_proxy", true),
+            sourceKey = res.optString("source_key", sourceKey)
+        )
+    }
+
+    fun upsertAnimeFollow(
+        ctx: Context,
+        detail: AnimeSubjectDetail,
+        autoCache: Boolean? = null,
+        preferredSourceKey: String? = null
+    ) {
+        val body = JSONObject()
+            .put("subject_id", detail.subjectId)
+            .put("title", detail.title)
+            .put("title_cn", detail.titleCn)
+            .put("cover_url", detail.coverUrl)
+            .put("total_episodes", detail.totalEpisodes)
+            .put("status", "watching")
+        if (autoCache != null) body.put("auto_cache", autoCache)
+        if (preferredSourceKey != null) body.put("preferred_source_key", preferredSourceKey)
+        request(ctx, "/api/anime/follows", method = "POST", jsonBody = body)
+    }
+
+    fun deleteAnimeFollow(ctx: Context, subjectId: Int) {
+        request(ctx, "/api/anime/follows/$subjectId", method = "DELETE")
+    }
+
+    fun saveAnimeProgress(
+        ctx: Context,
+        subjectId: Int,
+        epSort: Double,
+        epId: Int,
+        epTitle: String,
+        subjectTitle: String,
+        coverUrl: String,
+        positionSec: Double,
+        durationSec: Double,
+        sourceKey: String,
+        lineName: String
+    ) {
+        val body = JSONObject()
+            .put("subject_id", subjectId)
+            .put("ep_sort", epSort)
+            .put("ep_id", epId)
+            .put("ep_title", epTitle)
+            .put("subject_title", subjectTitle)
+            .put("cover_url", coverUrl)
+            .put("position_sec", positionSec)
+            .put("duration_sec", durationSec)
+            .put("last_source_key", sourceKey)
+            .put("last_line_name", lineName)
+        request(ctx, "/api/anime/progress", method = "POST", jsonBody = body)
+    }
+
+    fun enqueueAnimeCache(
+        ctx: Context,
+        subjectId: Int,
+        subjectTitle: String,
+        sourceKey: String,
+        epSort: Double,
+        epTitle: String,
+        episodeUrl: String
+    ) {
+        val epObj = JSONObject()
+            .put("ep_sort", epSort)
+            .put("ep_title", epTitle)
+            .put("episode_url", episodeUrl)
+        val body = JSONObject()
+            .put("subject_id", subjectId)
+            .put("subject_title", subjectTitle)
+            .put("source_key", sourceKey)
+            .put("episodes", JSONArray().put(epObj))
+        request(ctx, "/api/anime/cache/enqueue", method = "POST", jsonBody = body)
+    }
+
+    // ---------- URL Builder ----------
 
     fun fullUrl(ctx: Context, relOrAbs: String): String {
         if (relOrAbs.isBlank()) return ""
         if (relOrAbs.startsWith("http://") || relOrAbs.startsWith("https://")) return relOrAbs
         val base = Prefs.getServerUrl(ctx)
-        val joined = "$base$relOrAbs"
+        var joined = "$base$relOrAbs"
+        val at = Prefs.getAuthToken(ctx)
+        if (at.isNotBlank() && !joined.contains("at=") && !joined.contains("/api/anime/proxy/")) {
+            joined += (if (joined.contains("?")) "&" else "?") + "at=" + URLEncoder.encode(at, "UTF-8")
+        }
         val pt = Prefs.privateToken
-        if (pt.isNotBlank() && !joined.contains("pt=")) {
-            return joined + (if (joined.contains("?")) "&" else "?") + "pt=" + URLEncoder.encode(pt, "UTF-8")
+        if (pt.isNotBlank() && !joined.contains("pt=") && !joined.contains("/api/anime/proxy/")) {
+            joined += (if (joined.contains("?")) "&" else "?") + "pt=" + URLEncoder.encode(pt, "UTF-8")
         }
         return joined
     }

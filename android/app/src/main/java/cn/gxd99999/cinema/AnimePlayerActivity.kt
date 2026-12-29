@@ -1,0 +1,566 @@
+package cn.gxd99999.cinema
+
+import android.app.AlertDialog
+import android.net.Uri
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.view.KeyEvent
+import android.view.View
+import android.widget.SeekBar
+import android.widget.TextView
+import android.widget.Toast
+import androidx.annotation.OptIn
+import androidx.appcompat.app.AppCompatActivity
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
+import androidx.media3.common.C
+import androidx.media3.common.MediaItem
+import androidx.media3.common.MimeTypes
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.PlaybackParameters
+import androidx.media3.common.Player
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.exoplayer.DefaultRenderersFactory
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.ui.PlayerView
+import cn.gxd99999.cinema.data.AnimeEpisodeInfo
+import cn.gxd99999.cinema.data.AnimeProbedSource
+import cn.gxd99999.cinema.data.AnimeResolvedStream
+import cn.gxd99999.cinema.data.CinemaApi
+import cn.gxd99999.cinema.data.Prefs
+import cn.gxd99999.cinema.ui.TimeFmt
+import java.util.concurrent.Executors
+import kotlin.math.abs
+import kotlin.math.roundToInt
+
+object AnimePlaySession {
+    var subjectId: Int = 0
+    var subjectTitle: String = ""
+    var coverUrl: String = ""
+    var episodes: List<AnimeEpisodeInfo> = emptyList()
+    var initialIndex: Int = 0
+    var probedSources: List<AnimeProbedSource> = emptyList()
+    var sourceKey: String = ""
+    var roadIdx: Int = 0
+
+    fun set(
+        subjectId: Int,
+        subjectTitle: String,
+        coverUrl: String,
+        episodes: List<AnimeEpisodeInfo>,
+        initialIndex: Int,
+        probedSources: List<AnimeProbedSource>,
+        sourceKey: String,
+        roadIdx: Int
+    ) {
+        this.subjectId = subjectId
+        this.subjectTitle = subjectTitle
+        this.coverUrl = coverUrl
+        this.episodes = episodes
+        this.initialIndex = initialIndex
+        this.probedSources = probedSources
+        this.sourceKey = sourceKey
+        this.roadIdx = roadIdx
+    }
+}
+
+@OptIn(UnstableApi::class)
+class AnimePlayerActivity : AppCompatActivity() {
+
+    private val io = Executors.newSingleThreadExecutor()
+    private val main = Handler(Looper.getMainLooper())
+
+    private var player: ExoPlayer? = null
+    private lateinit var playerView: PlayerView
+    private lateinit var loadingBox: View
+    private lateinit var tvStatus: TextView
+    private lateinit var hud: View
+    private lateinit var tvTitle: TextView
+    private lateinit var tvSub: TextView
+    private lateinit var tvModeBadge: TextView
+    private lateinit var btnCache: TextView
+    private lateinit var btnPlay: TextView
+    private lateinit var btnPrev: TextView
+    private lateinit var btnNext: TextView
+    private lateinit var btnSpeed: TextView
+    private lateinit var seekBar: SeekBar
+    private lateinit var tvPos: TextView
+    private lateinit var tvDur: TextView
+
+    private var currentIdx: Int = 0
+    private var activeSourceKey: String = ""
+    private var activeRoadIdx: Int = 0
+    private var currentSpeed: Float = 1.0f
+    private var hudVisible: Boolean = true
+    private var userSeeking: Boolean = false
+    private var lastSavedAt: Long = 0L
+    private var resolveSerial: Int = 0
+
+    private var resolvedStream: AnimeResolvedStream? = null
+    private var usingProxy: Boolean = false
+    private var pendingResumeMs: Long = 0L
+
+    private val hideHudRunnable = Runnable { setHudVisible(false) }
+    private val tickRunnable = object : Runnable {
+        override fun run() {
+            updateProgressUi()
+            main.postDelayed(this, 500)
+        }
+    }
+
+    private fun currentEp(): AnimeEpisodeInfo? = AnimePlaySession.episodes.getOrNull(currentIdx)
+    private fun matchedSources(): List<AnimeProbedSource> =
+        AnimePlaySession.probedSources.filter { it.matched && it.roads.isNotEmpty() }
+
+    private fun activeSource(): AnimeProbedSource? =
+        matchedSources().find { it.sourceKey == activeSourceKey } ?: matchedSources().firstOrNull()
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        setContentView(R.layout.activity_anime_player)
+        enterImmersive()
+
+        if (AnimePlaySession.episodes.isEmpty()) {
+            finish()
+            return
+        }
+        currentIdx = AnimePlaySession.initialIndex.coerceIn(0, AnimePlaySession.episodes.lastIndex)
+        activeSourceKey = AnimePlaySession.sourceKey
+        activeRoadIdx = AnimePlaySession.roadIdx
+
+        playerView = findViewById(R.id.ap_player_view)
+        loadingBox = findViewById(R.id.ap_loading_box)
+        tvStatus = findViewById(R.id.ap_status_txt)
+        hud = findViewById(R.id.ap_hud)
+        tvTitle = findViewById(R.id.ap_title)
+        tvSub = findViewById(R.id.ap_subtitle)
+        tvModeBadge = findViewById(R.id.ap_mode_badge)
+        btnCache = findViewById(R.id.ap_btn_cache)
+        btnPlay = findViewById(R.id.ap_btn_play)
+        btnPrev = findViewById(R.id.ap_btn_prev)
+        btnNext = findViewById(R.id.ap_btn_next)
+        btnSpeed = findViewById(R.id.ap_btn_speed)
+        seekBar = findViewById(R.id.ap_seek)
+        tvPos = findViewById(R.id.ap_pos)
+        tvDur = findViewById(R.id.ap_dur)
+
+        bindControls()
+        initExo()
+        resolveAndPlay()
+    }
+
+    private fun enterImmersive() {
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        WindowInsetsControllerCompat(window, window.decorView).apply {
+            hide(WindowInsetsCompat.Type.systemBars())
+            systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        }
+    }
+
+    private fun initExo() {
+        val headers = mutableMapOf<String, String>()
+        val authToken = Prefs.getAuthToken(this)
+        if (authToken.isNotBlank()) headers["Authorization"] = "Bearer $authToken"
+        if (Prefs.privateToken.isNotBlank()) headers["X-Private-Token"] = Prefs.privateToken
+
+        val dsFactory = DefaultHttpDataSource.Factory()
+            .setConnectTimeoutMs(15_000)
+            .setReadTimeoutMs(45_000)
+            .setAllowCrossProtocolRedirects(true)
+            .setDefaultRequestProperties(headers)
+
+        val renderers = DefaultRenderersFactory(this)
+            .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON)
+
+        val exo = ExoPlayer.Builder(this, renderers)
+            .setMediaSourceFactory(DefaultMediaSourceFactory(dsFactory))
+            .build()
+
+        exo.addListener(object : Player.Listener {
+            override fun onPlaybackStateChanged(state: Int) {
+                if (state == Player.STATE_READY) {
+                    loadingBox.visibility = View.GONE
+                    if (pendingResumeMs > 5000L) {
+                        val dur = exo.duration
+                        if (dur <= 0 || pendingResumeMs < dur - 15_000L) {
+                            exo.seekTo(pendingResumeMs)
+                        }
+                        pendingResumeMs = 0L
+                    }
+                } else if (state == Player.STATE_BUFFERING) {
+                    tvStatus.text = "缓冲中..."
+                    loadingBox.visibility = View.VISIBLE
+                } else if (state == Player.STATE_ENDED) {
+                    saveProgress(true)
+                    if (currentIdx < AnimePlaySession.episodes.lastIndex) {
+                        switchEpisode(currentIdx + 1)
+                    }
+                }
+                refreshPlayBtn()
+            }
+
+            override fun onIsPlayingChanged(isPlaying: Boolean) {
+                refreshPlayBtn()
+                if (!isPlaying) saveProgress(false)
+            }
+
+            override fun onPlayerError(error: PlaybackException) {
+                val r = resolvedStream
+                // Automatic direct -> server proxy fallback on CORS/403/network error
+                if (r != null && !usingProxy && r.mode != "local_cache" && r.proxyUrl.isNotBlank()) {
+                    usingProxy = true
+                    tvModeBadge.text = "服务端代理"
+                    tvStatus.text = "直连受限，自动切至服务端代理..."
+                    loadingBox.visibility = View.VISIBLE
+                    playResolvedUrl(CinemaApi.fullUrl(this@AnimePlayerActivity, r.proxyUrl), r.isHls)
+                    return
+                }
+                loadingBox.visibility = View.GONE
+                Toast.makeText(
+                    this@AnimePlayerActivity,
+                    "播放失败(${error.errorCodeName})，请点击右上角「换源/线路」",
+                    Toast.LENGTH_LONG
+                ).show()
+                setHudVisible(true)
+            }
+        })
+
+        player = exo
+        playerView.player = exo
+        main.post(tickRunnable)
+    }
+
+    private fun bindControls() {
+        findViewById<View>(R.id.ap_root).setOnClickListener { setHudVisible(!hudVisible) }
+        playerView.setOnClickListener { setHudVisible(!hudVisible) }
+        findViewById<View>(R.id.ap_btn_back).setOnClickListener { finish() }
+        btnPlay.setOnClickListener { togglePlay() }
+        btnPrev.setOnClickListener { if (currentIdx > 0) switchEpisode(currentIdx - 1) }
+        btnNext.setOnClickListener { if (currentIdx < AnimePlaySession.episodes.lastIndex) switchEpisode(currentIdx + 1) }
+        btnSpeed.setOnClickListener { showSpeedDialog() }
+        findViewById<View>(R.id.ap_btn_eps).setOnClickListener { showEpisodesDialog() }
+        findViewById<View>(R.id.ap_btn_source).setOnClickListener { showSourceDialog() }
+        btnCache.setOnClickListener { enqueueCurrentCache() }
+
+        seekBar.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onStartTrackingTouch(sb: SeekBar?) {
+                userSeeking = true
+                scheduleHudHide(false)
+            }
+
+            override fun onProgressChanged(sb: SeekBar?, progress: Int, fromUser: Boolean) {
+                if (fromUser) {
+                    val dur = player?.duration?.takeIf { it > 0 && it != C.TIME_UNSET } ?: 0L
+                    if (dur > 0) tvPos.text = TimeFmt.formatMs(dur * progress / 1000L)
+                }
+            }
+
+            override fun onStopTrackingTouch(sb: SeekBar?) {
+                userSeeking = false
+                val exo = player ?: return
+                val dur = exo.duration.takeIf { it > 0 && it != C.TIME_UNSET } ?: return
+                exo.seekTo(dur * (sb?.progress ?: 0) / 1000L)
+                scheduleHudHide(true)
+            }
+        })
+    }
+
+    private fun matchEpisodeUrl(epSort: Double): String {
+        val rd = activeSource()?.roads?.getOrNull(activeRoadIdx) ?: return ""
+        val re = Regex("(?:第\\s*|ep\\s*|e\\s*)(\\d+(?:\\.\\d+)?)", RegexOption.IGNORE_CASE)
+        val numRe = Regex("(\\d+(?:\\.\\d+)?)")
+        for (ep in rd.episodes) {
+            val m = re.find(ep.name) ?: numRe.find(ep.name)
+            val v = m?.groupValues?.getOrNull(1)?.toDoubleOrNull()
+            if (v != null && abs(v - epSort) < 0.01) return ep.url
+        }
+        val idx = epSort.roundToInt() - 1
+        return rd.episodes.getOrNull(idx)?.url ?: rd.episodes.firstOrNull()?.url.orEmpty()
+    }
+
+    private fun resolveAndPlay(forceOnline: Boolean = false, bypassCache: Boolean = false) {
+        val ep = currentEp() ?: return
+        val serial = ++resolveSerial
+        resolvedStream = null
+        usingProxy = false
+        pendingResumeMs = if (!ep.completed && ep.positionSec > 5) (ep.positionSec * 1000.0).toLong() else 0L
+
+        tvTitle.text = AnimePlaySession.subjectTitle
+        val epName = ep.nameCn.ifBlank { ep.name }
+        tvSub.text = "第 ${ep.epLabel} 集" + if (epName.isNotBlank()) " · $epName" else ""
+        btnPrev.visibility = if (currentIdx > 0) View.VISIBLE else View.GONE
+        btnNext.visibility = if (currentIdx < AnimePlaySession.episodes.lastIndex) View.VISIBLE else View.GONE
+        btnCache.visibility = if (AnimePlaySession.subjectId > 0 && !ep.cacheReady) View.VISIBLE else View.GONE
+
+        tvStatus.text = if (ep.cacheReady && !forceOnline) "正在加载服务器本地缓存..." else "正在嗅探播放源（首次约 2~6 秒）..."
+        tvModeBadge.text = "解析中"
+        loadingBox.visibility = View.VISIBLE
+        player?.stop()
+
+        if (activeSourceKey.isBlank() && matchedSources().isNotEmpty()) {
+            activeSourceKey = matchedSources().first().sourceKey
+            activeRoadIdx = 0
+        }
+        val epUrl = matchEpisodeUrl(ep.sort)
+
+        io.execute {
+            try {
+                val res = CinemaApi.resolveAnimeStream(
+                    this,
+                    subjectId = AnimePlaySession.subjectId.takeIf { it > 0 },
+                    epSort = ep.sort,
+                    sourceKey = activeSourceKey,
+                    episodeUrl = epUrl,
+                    forceOnline = forceOnline,
+                    bypassCache = bypassCache
+                )
+                main.post {
+                    if (serial != resolveSerial || isFinishing) return@post
+                    resolvedStream = res
+                    if (res.mode == "local_cache") {
+                        usingProxy = false
+                        tvModeBadge.text = "本地缓存秒播"
+                        btnCache.visibility = View.GONE
+                        playResolvedUrl(CinemaApi.fullUrl(this, res.directUrl), false)
+                    } else {
+                        val useProxy = res.preferProxy || res.directUrl.isBlank()
+                        usingProxy = useProxy
+                        tvModeBadge.text = if (useProxy) "服务端代理" else "上游直连"
+                        val playUrl = if (useProxy) CinemaApi.fullUrl(this, res.proxyUrl) else res.directUrl
+                        playResolvedUrl(playUrl, res.isHls)
+                    }
+                }
+            } catch (e: Exception) {
+                main.post {
+                    if (serial != resolveSerial || isFinishing) return@post
+                    loadingBox.visibility = View.GONE
+                    tvModeBadge.text = "解析失败"
+                    Toast.makeText(this, e.message ?: "解析失败，请切换源/线路", Toast.LENGTH_LONG).show()
+                    setHudVisible(true)
+                }
+            }
+        }
+    }
+
+    private fun playResolvedUrl(url: String, isHls: Boolean) {
+        val exo = player ?: return
+        val builder = MediaItem.Builder().setUri(Uri.parse(url))
+        if (isHls) {
+            builder.setMimeType(MimeTypes.APPLICATION_M3U8)
+        }
+        exo.setMediaItem(builder.build())
+        exo.playbackParameters = PlaybackParameters(currentSpeed)
+        exo.prepare()
+        exo.playWhenReady = true
+        scheduleHudHide(true)
+    }
+
+    private fun switchEpisode(nextIdx: Int) {
+        saveProgress(true)
+        currentIdx = nextIdx.coerceIn(0, AnimePlaySession.episodes.lastIndex)
+        resolveAndPlay()
+    }
+
+    private fun enqueueCurrentCache() {
+        val ep = currentEp() ?: return
+        val sid = AnimePlaySession.subjectId
+        if (sid <= 0) return
+        val epUrl = matchEpisodeUrl(ep.sort)
+        io.execute {
+            try {
+                CinemaApi.enqueueAnimeCache(
+                    this,
+                    subjectId = sid,
+                    subjectTitle = AnimePlaySession.subjectTitle,
+                    sourceKey = activeSourceKey,
+                    epSort = ep.sort,
+                    epTitle = ep.nameCn.ifBlank { ep.name.ifBlank { "第${ep.epLabel}集" } },
+                    episodeUrl = epUrl
+                )
+                main.post {
+                    btnCache.text = "已入队"
+                    Toast.makeText(this, "第 ${ep.epLabel} 集已加入服务器缓存", Toast.LENGTH_SHORT).show()
+                }
+            } catch (e: Exception) {
+                main.post { Toast.makeText(this, e.message, Toast.LENGTH_SHORT).show() }
+            }
+        }
+    }
+
+    private fun showSourceDialog() {
+        val sources = matchedSources()
+        val entries = mutableListOf<Pair<String, () -> Unit>>()
+        sources.forEach { src ->
+            src.roads.forEachIndexed { rIdx, rd ->
+                val active = src.sourceKey == activeSourceKey && rIdx == activeRoadIdx
+                val label = "${src.sourceName} · ${rd.name} (${rd.episodes.size}集)" + if (active) "  ✓" else ""
+                entries.add(label to {
+                    activeSourceKey = src.sourceKey
+                    activeRoadIdx = rIdx
+                    resolveAndPlay(forceOnline = true)
+                })
+            }
+        }
+        val r = resolvedStream
+        if (r != null && !usingProxy && r.proxyUrl.isNotBlank()) {
+            entries.add("改走服务端代理流" to {
+                usingProxy = true
+                tvModeBadge.text = "服务端代理"
+                playResolvedUrl(CinemaApi.fullUrl(this, r.proxyUrl), r.isHls)
+            })
+        }
+        entries.add("↻ 重新嗅探当前线路" to { resolveAndPlay(forceOnline = true, bypassCache = true) })
+
+        AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle("切换播放源 / 线路")
+            .setItems(entries.map { it.first }.toTypedArray()) { _, which -> entries[which].second.invoke() }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    private fun showEpisodesDialog() {
+        val labels = AnimePlaySession.episodes.mapIndexed { idx, ep ->
+            val mark = if (idx == currentIdx) "▶ " else ""
+            val loc = if (ep.cacheReady) " [本地]" else ""
+            val nm = ep.nameCn.ifBlank { ep.name }
+            "${mark}第 ${ep.epLabel} 集$loc" + if (nm.isNotBlank()) " · $nm" else ""
+        }.toTypedArray()
+        AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle("选择剧集")
+            .setItems(labels) { _, which -> switchEpisode(which) }
+            .setNegativeButton("关闭", null)
+            .show()
+    }
+
+    private fun showSpeedDialog() {
+        val speeds = floatArrayOf(0.75f, 1.0f, 1.25f, 1.5f, 2.0f)
+        val labels = speeds.map { "${it}x" + if (abs(it - currentSpeed) < 0.01f) "  ✓" else "" }.toTypedArray()
+        AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle("播放倍速")
+            .setItems(labels) { _, idx ->
+                currentSpeed = speeds[idx]
+                btnSpeed.text = "${currentSpeed}x"
+                player?.playbackParameters = PlaybackParameters(currentSpeed)
+            }
+            .show()
+    }
+
+    private fun togglePlay() {
+        val exo = player ?: return
+        if (exo.isPlaying) exo.pause() else exo.play()
+        scheduleHudHide(true)
+    }
+
+    private fun refreshPlayBtn() {
+        btnPlay.text = if (player?.isPlaying == true) "❚❚ 暂停" else "▶ 播放"
+    }
+
+    private fun setHudVisible(visible: Boolean) {
+        hudVisible = visible
+        hud.visibility = if (visible) View.VISIBLE else View.GONE
+        scheduleHudHide(visible)
+    }
+
+    private fun scheduleHudHide(enable: Boolean) {
+        main.removeCallbacks(hideHudRunnable)
+        if (enable && player?.isPlaying == true) {
+            main.postDelayed(hideHudRunnable, 4000)
+        }
+    }
+
+    private fun updateProgressUi() {
+        val exo = player ?: return
+        val pos = exo.currentPosition.coerceAtLeast(0L)
+        val dur = exo.duration.takeIf { it > 0 && it != C.TIME_UNSET } ?: 0L
+        if (!userSeeking) {
+            tvPos.text = TimeFmt.formatMs(pos)
+            tvDur.text = TimeFmt.formatMs(dur)
+            if (dur > 0) seekBar.progress = ((pos * 1000L) / dur).toInt().coerceIn(0, 1000)
+        }
+        val now = System.currentTimeMillis()
+        if (exo.isPlaying && pos > 5000L && now - lastSavedAt > 10_000L) {
+            lastSavedAt = now
+            saveProgress(false)
+        }
+    }
+
+    private fun saveProgress(force: Boolean) {
+        val sid = AnimePlaySession.subjectId
+        val ep = currentEp() ?: return
+        if (sid <= 0) return
+        val exo = player ?: return
+        val posSec = exo.currentPosition.coerceAtLeast(0L) / 1000.0
+        val durSec = (exo.duration.takeIf { it > 0 && it != C.TIME_UNSET } ?: 0L) / 1000.0
+        if (!force && posSec < 5.0) return
+        if (posSec < 2.0) return
+        val lineName = activeSource()?.roads?.getOrNull(activeRoadIdx)?.name.orEmpty()
+        io.execute {
+            runCatching {
+                CinemaApi.saveAnimeProgress(
+                    this,
+                    subjectId = sid,
+                    epSort = ep.sort,
+                    epId = ep.epId,
+                    epTitle = ep.nameCn.ifBlank { ep.name.ifBlank { "第${ep.epLabel}集" } },
+                    subjectTitle = AnimePlaySession.subjectTitle,
+                    coverUrl = AnimePlaySession.coverUrl,
+                    positionSec = posSec,
+                    durationSec = durSec,
+                    sourceKey = activeSourceKey,
+                    lineName = lineName
+                )
+            }
+        }
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (event.action == KeyEvent.ACTION_DOWN) {
+            when (event.keyCode) {
+                KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> {
+                    if (!hudVisible) {
+                        togglePlay()
+                        setHudVisible(true)
+                        return true
+                    }
+                }
+                KeyEvent.KEYCODE_DPAD_RIGHT -> {
+                    if (!hudVisible) {
+                        player?.let { it.seekTo((it.currentPosition + 15_000L).coerceAtMost(it.duration.coerceAtLeast(0L))) }
+                        setHudVisible(true)
+                        return true
+                    }
+                }
+                KeyEvent.KEYCODE_DPAD_LEFT -> {
+                    if (!hudVisible) {
+                        player?.let { it.seekTo((it.currentPosition - 15_000L).coerceAtLeast(0L)) }
+                        setHudVisible(true)
+                        return true
+                    }
+                }
+                KeyEvent.KEYCODE_MENU -> {
+                    showSourceDialog()
+                    return true
+                }
+            }
+        }
+        return super.dispatchKeyEvent(event)
+    }
+
+    override fun onPause() {
+        super.onPause()
+        saveProgress(true)
+        player?.pause()
+    }
+
+    override fun onDestroy() {
+        main.removeCallbacks(tickRunnable)
+        main.removeCallbacks(hideHudRunnable)
+        player?.release()
+        player = null
+        super.onDestroy()
+    }
+}
