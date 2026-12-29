@@ -210,7 +210,9 @@ async def _http_fetch(
     req_headers = {"User-Agent": DEFAULT_UA, "Accept": "*/*"}
     if headers:
         req_headers.update({k: str(v) for k, v in headers.items() if v is not None})
-    proxy = CLASH_PROXY_URL if (use_clash and CLASH_PROXY_URL) else None
+    # Never route localhost/loopback through Clash proxy even if use_clash is accidentally checked
+    is_loopback = url.startswith(("http://127.0.0.1", "http://localhost", "http://[::1]"))
+    proxy = CLASH_PROXY_URL if (use_clash and CLASH_PROXY_URL and not is_loopback) else None
     kwargs: dict[str, Any] = {"params": query or None}
     if method.upper() == "POST":
         if body_type == "json":
@@ -221,7 +223,7 @@ async def _http_fetch(
             kwargs["content"] = body if isinstance(body, (str, bytes)) else json.dumps(body)
 
     async with httpx.AsyncClient(
-        timeout=timeout,
+        timeout=httpx.Timeout(connect=4.5, read=timeout, write=10.0, pool=5.0),
         follow_redirects=True,
         verify=False,
         headers=req_headers,

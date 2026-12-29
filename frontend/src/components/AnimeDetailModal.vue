@@ -78,18 +78,33 @@
             <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
               <strong>可用播放源</strong>
               <span class="section-sub">
-                {{ probing ? '正在并发探测全部启用的 AnimeFlow 源...' : `匹配成功 ${matchedSources.length} / ${probedSources.length} 个源` }}
+                <template v-if="probing">
+                  正在并发探测播放源{{ probeTotal > 0 ? ` (${probedSources.length} / ${probeTotal})` : '...' }}{{ matchedSources.length ? ` · 已命中 ${matchedSources.length} 个` : '' }}
+                </template>
+                <template v-else>
+                  匹配成功 {{ matchedSources.length }} / {{ probedSources.length }} 个源
+                </template>
               </span>
             </div>
-            <div style="display:flex;gap:6px;align-items:center">
+            <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
               <input
                 class="input"
-                style="width:170px;padding:5px 10px;font-size:12px"
+                style="width:165px;padding:5px 10px;font-size:12px"
                 v-model="customKeyword"
                 placeholder="换关键词搜源..."
-                @keyup.enter="probeSources"
+                @keyup.enter="probeSources({ refresh: true })"
               />
-              <button class="btn" :disabled="probing" @click="probeSources">↻ 重搜源</button>
+              <button class="btn" :disabled="probing" @click="probeSources({ refresh: true })">↻ 重搜源</button>
+              <button
+                v-if="hasPrivateToken"
+                class="btn"
+                :class="{ 'btn-primary': includePrivateSources }"
+                :disabled="probing"
+                title="默认跳过私密源（如 Hanime1）以提速，点击可包含私密源重新探测"
+                @click="togglePrivateProbe"
+              >
+                {{ includePrivateSources ? '🔒 已含私密源' : '🔒 +搜私密源' }}
+              </button>
             </div>
           </div>
 
@@ -222,8 +237,8 @@
 </template>
 
 <script setup>
-import { computed, onMounted, ref } from 'vue'
-import { apiFetch } from '../api'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { apiFetch, getPrivateToken } from '../api'
 
 const props = defineProps({
   subjectId: { type: Number, required: true },
@@ -238,10 +253,14 @@ const followBusy = ref(false)
 const seasonCaching = ref(false)
 
 const probing = ref(false)
+const probeTotal = ref(0)
 const probedSources = ref([])
 const activeSourceKey = ref('')
 const activeRoadIdx = ref(0)
 const customKeyword = ref('')
+const includePrivateSources = ref(false)
+const hasPrivateToken = computed(() => Boolean(getPrivateToken()))
+let probeAbortCtrl = null
 
 const epDesc = ref(false)
 const epPage = ref(1)
@@ -372,26 +391,103 @@ async function loadDetail() {
   }
 }
 
-async function probeSources() {
+function togglePrivateProbe() {
+  includePrivateSources.value = !includePrivateSources.value
+  probeSources({ refresh: true })
+}
+
+async function probeSources(opts = {}) {
+  if (probeAbortCtrl) {
+    try {
+      probeAbortCtrl.abort()
+    } catch {}
+  }
+  const ctrl = new AbortController()
+  probeAbortCtrl = ctrl
   probing.value = true
+  probeTotal.value = 0
+  probedSources.value = []
+  activeSourceKey.value = ''
+  activeRoadIdx.value = 0
+
   try {
+    const params = new URLSearchParams()
     const kw = customKeyword.value.trim()
-    const qs = kw ? `?keyword=${encodeURIComponent(kw)}` : ''
-    const res = await apiFetch(`/api/anime/subject/${props.subjectId}/sources${qs}`)
-    probedSources.value = res.sources || []
-    const matched = matchedSources.value
-    if (matched.length) {
-      const pref = follow.value.preferred_source_key
-      const foundPref = pref && matched.find((s) => s.source_key === pref)
-      activeSourceKey.value = foundPref ? foundPref.source_key : matched[0].source_key
-      activeRoadIdx.value = 0
-    } else {
-      activeSourceKey.value = ''
+    if (kw) params.set('keyword', kw)
+    if (includePrivateSources.value) params.set('include_private', '1')
+    if (opts.refresh) params.set('refresh', '1')
+    const qs = params.toString() ? `?${params.toString()}` : ''
+
+    const headers = {}
+    const pt = getPrivateToken()
+    if (pt) headers['X-Private-Token'] = pt
+
+    const resp = await fetch(`/api/anime/subject/${props.subjectId}/sources/stream${qs}`, {
+      credentials: 'same-origin',
+      headers,
+      signal: ctrl.signal,
+    })
+    if (!resp.ok || !resp.body) {
+      // Fallback to standard JSON endpoint
+      const res = await apiFetch(`/api/anime/subject/${props.subjectId}/sources${qs}`)
+      if (ctrl.signal.aborted) return
+      probedSources.value = res.sources || []
+      probeTotal.value = probedSources.value.length
+      if (matchedSources.value.length) {
+        const pref = follow.value.preferred_source_key
+        const foundPref = pref && matchedSources.value.find((s) => s.source_key === pref)
+        activeSourceKey.value = foundPref ? foundPref.source_key : matchedSources.value[0].source_key
+      }
+      return
     }
+
+    const reader = resp.body.getReader()
+    const decoder = new TextDecoder()
+    let buf = ''
+    const pref = follow.value.preferred_source_key
+
+    const handleLine = (line) => {
+      const trimmed = line.trim()
+      if (!trimmed) return
+      let msg
+      try {
+        msg = JSON.parse(trimmed)
+      } catch {
+        return
+      }
+      if (msg.type === 'meta') {
+        probeTotal.value = Number(msg.total || 0)
+      } else if (msg.type === 'source' && msg.source) {
+        const item = msg.source
+        probedSources.value = [...probedSources.value, item]
+        if (item.matched && item.roads?.length) {
+          if (!activeSourceKey.value || (pref && item.source_key === pref)) {
+            activeSourceKey.value = item.source_key
+            activeRoadIdx.value = 0
+          }
+        }
+      }
+    }
+
+    while (true) {
+      const { value, done } = await reader.read()
+      if (done) break
+      if (ctrl.signal.aborted) return
+      buf += decoder.decode(value, { stream: true })
+      let nlIdx
+      while ((nlIdx = buf.indexOf('\n')) >= 0) {
+        handleLine(buf.slice(0, nlIdx))
+        buf = buf.slice(nlIdx + 1)
+      }
+    }
+    if (buf.trim()) handleLine(buf)
   } catch (e) {
-    emit('toast', e.message)
+    if (e?.name === 'AbortError') return
+    emit('toast', e.message || '探测播放源失败')
   } finally {
-    probing.value = false
+    if (probeAbortCtrl === ctrl) {
+      probing.value = false
+    }
   }
 }
 
@@ -589,6 +685,14 @@ async function retryLoad() {
 
 onMounted(async () => {
   await retryLoad()
+})
+
+onBeforeUnmount(() => {
+  if (probeAbortCtrl) {
+    try {
+      probeAbortCtrl.abort()
+    } catch {}
+  }
 })
 </script>
 

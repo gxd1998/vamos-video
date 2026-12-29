@@ -574,69 +574,182 @@ async def api_source_chapters(
     return {"source_key": source_key, "source_name": row["name"], "roads": roads}
 
 
-@router.get("/subject/{subject_id}/sources")
-async def api_subject_match_sources(
+_PROBE_CACHE: dict[tuple[int, str, bool], tuple[float, list[dict[str, Any]]]] = {}
+_PROBE_CACHE_TTL_SEC = 300.0
+
+
+def _probe_cache_get(key: tuple[int, str, bool]) -> Optional[list[dict[str, Any]]]:
+    entry = _PROBE_CACHE.get(key)
+    if not entry:
+        return None
+    ts, data = entry
+    if time.time() - ts > _PROBE_CACHE_TTL_SEC:
+        _PROBE_CACHE.pop(key, None)
+        return None
+    return data
+
+
+def _probe_cache_set(key: tuple[int, str, bool], data: list[dict[str, Any]]) -> None:
+    if len(_PROBE_CACHE) > 120:
+        # Evict oldest quarter
+        oldest = sorted(_PROBE_CACHE.items(), key=lambda kv: kv[1][0])[:30]
+        for k, _ in oldest:
+            _PROBE_CACHE.pop(k, None)
+    _PROBE_CACHE[key] = (time.time(), data)
+
+
+async def _prepare_probe_context(
     subject_id: int,
-    keyword: str = Query(default=""),
-    x_private_token: Optional[str] = Header(default=None),
-    pt: Optional[str] = Query(default=None),
-    user: dict[str, Any] = Depends(get_current_user),
-):
-    detail = await bangumi.get_subject_detail(subject_id)
+    keyword: str,
+    user: dict[str, Any],
+    x_private_token: Optional[str],
+    pt: Optional[str],
+    include_private: bool,
+) -> tuple[list[str], str, list[dict[str, Any]], bool]:
+    try:
+        detail = await bangumi.get_subject_detail(subject_id)
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=str(exc))
     titles = [t for t in [keyword.strip(), detail.get("title_cn"), detail.get("title"), detail.get("original_title")] if t]
     titles.extend(detail.get("aliases") or [])
     titles = list(dict.fromkeys(titles))
     primary_kw = titles[0] if titles else ""
 
-    unlocked = _is_priv_unlocked(user, x_private_token, pt)
-    enabled = rules.list_sources(only_enabled=True, include_private=unlocked)
+    priv_allowed = bool(include_private) and _is_priv_unlocked(user, x_private_token, pt)
+    enabled = rules.list_sources(only_enabled=True, include_private=priv_allowed)
     if not enabled:
         try:
             await rules.sync_official_rules()
-            enabled = rules.list_sources(only_enabled=True, include_private=unlocked)
+            enabled = rules.list_sources(only_enabled=True, include_private=priv_allowed)
         except Exception as exc:
             logger.warning("Auto-sync on empty sources failed: %s", exc)
+    return titles, primary_kw, enabled, priv_allowed
 
-    async def _probe_source(src: dict[str, Any]) -> dict[str, Any]:
-        row = rules.get_source_row(src["source_key"])
-        try:
-            search_items = await asyncio.wait_for(rules.search_source(row, primary_kw), timeout=22.0)
-            if not search_items and len(titles) > 1:
-                search_items = await asyncio.wait_for(rules.search_source(row, titles[1]), timeout=22.0)
-            best = rules.pick_best_search_match(titles, search_items)
-            if not best:
-                return {
-                    "source_key": src["source_key"],
-                    "source_name": src["name"],
-                    "matched": False,
-                    "candidates": search_items[:8],
-                    "roads": [],
-                    "error": "",
-                }
-            roads = await asyncio.wait_for(rules.fetch_chapters(row, best["source"]), timeout=15.0)
+
+async def _probe_single_source(
+    src: dict[str, Any],
+    titles: list[str],
+    primary_kw: str,
+) -> dict[str, Any]:
+    row = rules.get_source_row(src["source_key"])
+    is_priv = bool(src.get("is_private"))
+    search_timeout = 18.0 if is_priv else 8.0
+    fallback_timeout = 6.0
+    chapter_timeout = 15.0 if is_priv else 8.0
+    try:
+        t0 = time.monotonic()
+        search_items = await asyncio.wait_for(rules.search_source(row, primary_kw), timeout=search_timeout)
+        elapsed = time.monotonic() - t0
+        # Only try secondary title if the source responded quickly and returned 0 results
+        if not search_items and len(titles) > 1 and not is_priv and elapsed < 4.5:
+            search_items = await asyncio.wait_for(rules.search_source(row, titles[1]), timeout=fallback_timeout)
+        best = rules.pick_best_search_match(titles, search_items)
+        if not best:
             return {
                 "source_key": src["source_key"],
                 "source_name": src["name"],
-                "matched": bool(roads),
-                "matched_title": best["name"],
-                "matched_source": best["source"],
-                "match_score": best["score"],
+                "is_private": is_priv,
+                "matched": False,
                 "candidates": search_items[:8],
-                "roads": roads,
+                "roads": [],
                 "error": "",
             }
-        except Exception as exc:
-            return {
-                "source_key": src["source_key"],
-                "source_name": src["name"],
-                "matched": False,
-                "candidates": [],
-                "roads": [],
-                "error": str(exc)[:120],
-            }
+        roads = await asyncio.wait_for(rules.fetch_chapters(row, best["source"]), timeout=chapter_timeout)
+        return {
+            "source_key": src["source_key"],
+            "source_name": src["name"],
+            "is_private": is_priv,
+            "matched": bool(roads),
+            "matched_title": best["name"],
+            "matched_source": best["source"],
+            "match_score": best["score"],
+            "candidates": search_items[:8],
+            "roads": roads,
+            "error": "",
+        }
+    except Exception as exc:
+        err_msg = str(exc) or type(exc).__name__
+        return {
+            "source_key": src["source_key"],
+            "source_name": src["name"],
+            "is_private": is_priv,
+            "matched": False,
+            "candidates": [],
+            "roads": [],
+            "error": err_msg[:120],
+        }
 
-    probed = await asyncio.gather(*[_probe_source(s) for s in enabled])
+
+@router.get("/subject/{subject_id}/sources")
+async def api_subject_match_sources(
+    subject_id: int,
+    keyword: str = Query(default=""),
+    include_private: bool = Query(default=False),
+    refresh: bool = Query(default=False),
+    x_private_token: Optional[str] = Header(default=None),
+    pt: Optional[str] = Query(default=None),
+    user: dict[str, Any] = Depends(get_current_user),
+):
+    titles, primary_kw, enabled, priv_allowed = await _prepare_probe_context(
+        subject_id, keyword, user, x_private_token, pt, include_private
+    )
+    cache_key = (subject_id, primary_kw, priv_allowed)
+    if not refresh:
+        cached = _probe_cache_get(cache_key)
+        if cached is not None:
+            return {"subject_id": subject_id, "keyword": primary_kw, "sources": cached}
+
+    probed = await asyncio.gather(*[_probe_single_source(s, titles, primary_kw) for s in enabled])
+    _probe_cache_set(cache_key, probed)
     return {"subject_id": subject_id, "keyword": primary_kw, "sources": probed}
+
+
+@router.get("/subject/{subject_id}/sources/stream")
+async def api_subject_match_sources_stream(
+    subject_id: int,
+    keyword: str = Query(default=""),
+    include_private: bool = Query(default=False),
+    refresh: bool = Query(default=False),
+    x_private_token: Optional[str] = Header(default=None),
+    pt: Optional[str] = Query(default=None),
+    user: dict[str, Any] = Depends(get_current_user),
+):
+    titles, primary_kw, enabled, priv_allowed = await _prepare_probe_context(
+        subject_id, keyword, user, x_private_token, pt, include_private
+    )
+    cache_key = (subject_id, primary_kw, priv_allowed)
+    cached = None if refresh else _probe_cache_get(cache_key)
+
+    async def _gen():
+        if cached is not None:
+            yield json.dumps({"type": "meta", "total": len(cached), "keyword": primary_kw, "cached": True}, ensure_ascii=False) + "\n"
+            for item in cached:
+                yield json.dumps({"type": "source", "source": item}, ensure_ascii=False) + "\n"
+            yield json.dumps({"type": "done"}, ensure_ascii=False) + "\n"
+            return
+
+        yield json.dumps({"type": "meta", "total": len(enabled), "keyword": primary_kw, "cached": False}, ensure_ascii=False) + "\n"
+        order_map = {s["source_key"]: idx for idx, s in enumerate(enabled)}
+        tasks = [asyncio.create_task(_probe_single_source(s, titles, primary_kw)) for s in enabled]
+        collected: list[dict[str, Any]] = []
+        try:
+            for coro in asyncio.as_completed(tasks):
+                item = await coro
+                collected.append(item)
+                yield json.dumps({"type": "source", "source": item}, ensure_ascii=False) + "\n"
+            collected.sort(key=lambda x: order_map.get(x["source_key"], 999))
+            _probe_cache_set(cache_key, collected)
+            yield json.dumps({"type": "done"}, ensure_ascii=False) + "\n"
+        finally:
+            for t in tasks:
+                if not t.done():
+                    t.cancel()
+
+    return StreamingResponse(
+        _gen(),
+        media_type="application/x-ndjson",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
 
 
 class ResolveEpisodeBody(BaseModel):
