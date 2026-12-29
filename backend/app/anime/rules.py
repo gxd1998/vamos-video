@@ -24,6 +24,7 @@ DEFAULT_UA = (
 
 # High-reliability default enabled sources (mostly API / captcha-free)
 DEFAULT_ENABLED_PRIORITY: dict[str, int] = {
+    "age": 1,
     "girigiri": 10,
     "lzizy": 15,
     "cyc": 20,
@@ -31,7 +32,6 @@ DEFAULT_ENABLED_PRIORITY: dict[str, int] = {
     "milimili": 30,
     "neosek": 35,
     "7sefun": 40,
-    "age": 45,
     "mxdm": 50,
 }
 DEFAULT_CLASH_KEYS = {"neosek", "xfdmnext"}

@@ -257,6 +257,7 @@ const probeTotal = ref(0)
 const probedSources = ref([])
 const activeSourceKey = ref('')
 const activeRoadIdx = ref(0)
+const userPickedSource = ref(false)
 const customKeyword = ref('')
 const includePrivateSources = ref(false)
 const hasPrivateToken = computed(() => Boolean(getPrivateToken()))
@@ -269,7 +270,11 @@ const jumpEpInput = ref('')
 const highlightedEpSort = ref(null)
 let highlightTimer = null
 
-const matchedSources = computed(() => probedSources.value.filter((s) => s.matched && s.roads?.length))
+const matchedSources = computed(() =>
+  probedSources.value
+    .filter((s) => s.matched && s.roads?.length)
+    .sort((a, b) => (a.priority ?? 100) - (b.priority ?? 100))
+)
 const activeSource = computed(() => matchedSources.value.find((s) => s.source_key === activeSourceKey.value) || matchedSources.value[0] || null)
 
 const displayEpisodes = computed(() => {
@@ -409,6 +414,7 @@ async function probeSources(opts = {}) {
   probedSources.value = []
   activeSourceKey.value = ''
   activeRoadIdx.value = 0
+  userPickedSource.value = false
 
   try {
     const params = new URLSearchParams()
@@ -460,8 +466,12 @@ async function probeSources(opts = {}) {
       } else if (msg.type === 'source' && msg.source) {
         const item = msg.source
         probedSources.value = [...probedSources.value, item]
-        if (item.matched && item.roads?.length) {
-          if (!activeSourceKey.value || (pref && item.source_key === pref)) {
+        if (item.matched && item.roads?.length && !userPickedSource.value) {
+          const curObj = matchedSources.value.find((s) => s.source_key === activeSourceKey.value)
+          const curIsPref = Boolean(pref && curObj && curObj.source_key === pref)
+          const itemIsPref = Boolean(pref && item.source_key === pref)
+          const itemHigherPrio = !curObj || (item.priority ?? 100) < (curObj.priority ?? 100)
+          if (itemIsPref || (!curIsPref && itemHigherPrio)) {
             activeSourceKey.value = item.source_key
             activeRoadIdx.value = 0
           }
@@ -492,6 +502,7 @@ async function probeSources(opts = {}) {
 }
 
 function selectSource(skey) {
+  userPickedSource.value = true
   activeSourceKey.value = skey
   activeRoadIdx.value = 0
 }

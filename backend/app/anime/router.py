@@ -633,6 +633,7 @@ async def _probe_single_source(
 ) -> dict[str, Any]:
     row = rules.get_source_row(src["source_key"])
     is_priv = bool(src.get("is_private"))
+    prio = int(src.get("priority") or 100)
     search_timeout = 18.0 if is_priv else 8.0
     fallback_timeout = 6.0
     chapter_timeout = 15.0 if is_priv else 8.0
@@ -648,6 +649,7 @@ async def _probe_single_source(
             return {
                 "source_key": src["source_key"],
                 "source_name": src["name"],
+                "priority": prio,
                 "is_private": is_priv,
                 "matched": False,
                 "candidates": search_items[:8],
@@ -658,6 +660,7 @@ async def _probe_single_source(
         return {
             "source_key": src["source_key"],
             "source_name": src["name"],
+            "priority": prio,
             "is_private": is_priv,
             "matched": bool(roads),
             "matched_title": best["name"],
@@ -672,6 +675,7 @@ async def _probe_single_source(
         return {
             "source_key": src["source_key"],
             "source_name": src["name"],
+            "priority": prio,
             "is_private": is_priv,
             "matched": False,
             "candidates": [],
