@@ -16,6 +16,7 @@ from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Res
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
+from .anime import bangumi as anime_bangumi
 from .anime.downloader import cache_manager
 from .anime.router import get_current_user, require_admin, router as anime_router
 from .anime.sniffer import sniffer
@@ -112,6 +113,7 @@ async def lifespan(_app: FastAPI):
         auto_cache_task.cancel()
         await cache_manager.stop()
         await sniffer.close()
+        await anime_bangumi.close_clients()
 
 
 app = FastAPI(title="方隅影院 Vamos Cinema", version="2.0.0", lifespan=lifespan)

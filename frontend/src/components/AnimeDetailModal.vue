@@ -4,7 +4,10 @@
       <div v-if="loading" class="empty-state" style="padding:48px 0">加载番剧详情中...</div>
       <div v-else-if="err" class="empty-state" style="padding:48px 0;color:#f5b4b4">
         {{ err }}
-        <div style="margin-top:12px"><button class="btn" @click="$emit('close')">关闭</button></div>
+        <div style="margin-top:14px;display:flex;gap:8px;justify-content:center">
+          <button class="btn btn-primary" @click="retryLoad">↻ 重试</button>
+          <button class="btn" @click="$emit('close')">关闭</button>
+        </div>
       </div>
 
       <template v-else-if="detail">
@@ -577,11 +580,15 @@ function openPlayer(ep) {
 
 defineExpose({ reload: loadDetail })
 
-onMounted(async () => {
+async function retryLoad() {
   await loadDetail()
   if (detail.value) {
     probeSources()
   }
+}
+
+onMounted(async () => {
+  await retryLoad()
 })
 </script>
 

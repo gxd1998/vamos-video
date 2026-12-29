@@ -28,14 +28,16 @@ ALLOWED_IMAGE_HOSTS = {
 }
 
 
-def _cache_get(key: str) -> Optional[Any]:
+def _cache_get(key: str, *, allow_stale: bool = False) -> Optional[Any]:
     now = int(time.time())
     with db_session() as conn:
         row = conn.execute(
             "SELECT payload_json, expires_at FROM anime_bgm_cache WHERE cache_key = ?",
             (key,),
         ).fetchone()
-    if not row or int(row["expires_at"]) < now:
+    if not row:
+        return None
+    if not allow_stale and int(row["expires_at"]) < now:
         return None
     try:
         return json.loads(row["payload_json"])
@@ -58,34 +60,115 @@ def _cache_set(key: str, payload: Any, ttl_sec: int) -> None:
         )
 
 
+_bgm_client: Optional[httpx.AsyncClient] = None
+_client_lock = asyncio.Lock()
+
+
+async def _get_bgm_client() -> httpx.AsyncClient:
+    global _bgm_client
+    if _bgm_client is not None and not _bgm_client.is_closed:
+        return _bgm_client
+    async with _client_lock:
+        if _bgm_client is None or _bgm_client.is_closed:
+            _bgm_client = httpx.AsyncClient(
+                timeout=httpx.Timeout(connect=4.5, read=10.0, write=10.0, pool=5.0),
+                limits=httpx.Limits(max_connections=20, max_keepalive_connections=10, keepalive_expiry=60.0),
+                headers=BGM_HEADERS,
+                follow_redirects=True,
+                proxy=CLASH_PROXY_URL or None,
+            )
+    return _bgm_client
+
+
+async def _close_later(client: httpx.AsyncClient, delay: float = 15.0) -> None:
+    try:
+        await asyncio.sleep(delay)
+        if not client.is_closed:
+            await client.aclose()
+    except Exception:
+        pass
+
+
+async def _reset_bgm_client(failed_client: Optional[httpx.AsyncClient] = None, *, immediate: bool = False) -> None:
+    global _bgm_client
+    async with _client_lock:
+        if failed_client is not None and _bgm_client is not failed_client:
+            return
+        old = _bgm_client
+        _bgm_client = None
+    if old is not None and not old.is_closed:
+        if immediate:
+            try:
+                await old.aclose()
+            except Exception:
+                pass
+        else:
+            asyncio.create_task(_close_later(old))
+
+
+async def close_clients() -> None:
+    await _reset_bgm_client(immediate=True)
+
+
 async def _bgm_request(
     method: str,
     path: str,
     *,
     params: Optional[dict[str, Any]] = None,
     json_body: Optional[dict[str, Any]] = None,
-    timeout: float = 15.0,
+    timeout: float = 10.0,
+    retries: int = 3,
 ) -> Any:
     url = path if path.startswith("http") else f"{BGM_API_BASE}{path}"
     last_err: Optional[Exception] = None
-    # Try Clash proxy first if configured, then direct fallback (fast and reliable on vamos)
-    proxies = [CLASH_PROXY_URL, None] if CLASH_PROXY_URL else [None]
-    for proxy in proxies:
+    proxy_refused = False
+
+    for attempt in range(max(1, retries)):
+        client: Optional[httpx.AsyncClient] = None
         try:
-            async with httpx.AsyncClient(
-                timeout=timeout,
-                headers=BGM_HEADERS,
-                follow_redirects=True,
-                proxy=proxy,
-            ) as client:
-                resp = await client.request(method, url, params=params, json=json_body)
-                if resp.status_code >= 400:
-                    raise RuntimeError(f"Bangumi API HTTP {resp.status_code}: {resp.text[:200]}")
-                return resp.json()
+            client = await _get_bgm_client()
+            resp = await client.request(method, url, params=params, json=json_body, timeout=timeout)
+            if resp.status_code == 404:
+                raise RuntimeError("Bangumi 条目不存在 (404)")
+            if resp.status_code in (429, 500, 502, 503, 504):
+                last_err = RuntimeError(f"Bangumi API HTTP {resp.status_code}")
+                await asyncio.sleep(0.3 * (attempt + 1))
+                continue
+            if resp.status_code >= 400:
+                raise RuntimeError(f"Bangumi API HTTP {resp.status_code}: {resp.text[:200]}")
+            return resp.json()
+        except RuntimeError:
+            raise
         except Exception as exc:
             last_err = exc
-            logger.debug("Bangumi request via proxy=%s failed: %s", proxy, exc)
-    raise RuntimeError(f"Bangumi 接口请求失败: {last_err}")
+            err_txt = str(exc).lower()
+            if "127.0.0.1" in err_txt or "connection refused" in err_txt:
+                proxy_refused = True
+                break
+            logger.debug("Bangumi request attempt %d/%d failed (%s): %s", attempt + 1, retries, type(exc).__name__, exc)
+            # Recycle pooled socket if Clash dropped the TLS/TCP connection
+            if isinstance(exc, (httpx.ConnectError, httpx.RemoteProtocolError, httpx.ReadError)):
+                await _reset_bgm_client(client)
+            if attempt + 1 < retries:
+                await asyncio.sleep(0.25 * (attempt + 1))
+
+    # Only fall back to direct if local Clash proxy itself refused connection
+    if CLASH_PROXY_URL and proxy_refused:
+        try:
+            async with httpx.AsyncClient(
+                timeout=httpx.Timeout(connect=3.0, read=8.0, write=8.0, pool=3.0),
+                headers=BGM_HEADERS,
+                follow_redirects=True,
+                proxy=None,
+            ) as direct_client:
+                resp = await direct_client.request(method, url, params=params, json=json_body)
+                if resp.status_code < 400:
+                    return resp.json()
+        except Exception as exc:
+            last_err = exc
+
+    err_desc = f"{type(last_err).__name__}: {last_err}" if last_err else "未知网络错误"
+    raise RuntimeError(f"Bangumi 接口请求失败（请点击重试）: {err_desc}")
 
 
 def _extract_cover(images: Optional[dict[str, Any]]) -> str:
@@ -139,7 +222,13 @@ async def get_calendar(force_refresh: bool = False) -> list[dict[str, Any]]:
         cached = _cache_get(cache_key)
         if cached is not None:
             return cached
-    data = await _bgm_request("GET", "/calendar")
+    try:
+        data = await _bgm_request("GET", "/calendar")
+    except Exception:
+        stale = _cache_get(cache_key, allow_stale=True)
+        if stale is not None:
+            return stale
+        raise
     days: list[dict[str, Any]] = []
     for entry in data or []:
         wd = entry.get("weekday") or {}
@@ -220,7 +309,24 @@ async def get_subject_detail(subject_id: int, force_refresh: bool = False) -> di
         if cached is not None:
             return cached
 
-    subj = await _bgm_request("GET", f"/v0/subjects/{subject_id}")
+    page_size = 100
+    max_episodes = 5000
+    try:
+        # Fetch subject metadata and page 1 of episodes concurrently (cuts latency in half!)
+        subj, first_data = await asyncio.gather(
+            _bgm_request("GET", f"/v0/subjects/{subject_id}"),
+            _bgm_request(
+                "GET",
+                "/v0/episodes",
+                params={"subject_id": subject_id, "type": 0, "limit": page_size, "offset": 0},
+            ),
+        )
+    except Exception:
+        stale = _cache_get(cache_key, allow_stale=True)
+        if stale is not None:
+            return stale
+        raise
+
     card = _normalize_subject_card(subj)
 
     # Extract aliases from infobox for better source search matching
@@ -235,14 +341,7 @@ async def get_subject_detail(subject_id: int, force_refresh: bool = False) -> di
                     if isinstance(v, dict) and v.get("v"):
                         aliases.append(str(v["v"]).strip())
 
-    # Fetch all main episodes (type=0); page 1 first, then remaining pages via pooled client with retry
-    page_size = 100
-    max_episodes = 5000
-    first_data = await _bgm_request(
-        "GET",
-        "/v0/episodes",
-        params={"subject_id": subject_id, "type": 0, "limit": page_size, "offset": 0},
-    )
+    # Fetch remaining episode pages via the shared pooled client (up to 5000 eps)
     raw_eps: list[dict[str, Any]] = list(first_data.get("data") or [])
     total = min(int(first_data.get("total") or len(raw_eps)), max_episodes)
     partial_failure = False
@@ -251,41 +350,22 @@ async def get_subject_detail(subject_id: int, force_refresh: bool = False) -> di
         sem = asyncio.Semaphore(3)
         offsets = list(range(len(raw_eps), total, page_size))
 
-        async def _fetch_page(client: httpx.AsyncClient, off: int) -> Optional[list[dict[str, Any]]]:
+        async def _fetch_page(off: int) -> Optional[list[dict[str, Any]]]:
             async with sem:
-                for attempt in range(3):
-                    try:
-                        resp = await client.get(
-                            f"{BGM_API_BASE}/v0/episodes",
-                            params={"subject_id": subject_id, "type": 0, "limit": page_size, "offset": off},
-                        )
-                        if resp.status_code == 200:
-                            return list(resp.json().get("data") or [])
-                        logger.debug("Bangumi ep page offset=%d HTTP %d (try %d)", off, resp.status_code, attempt + 1)
-                    except Exception as exc:
-                        logger.debug("Bangumi ep page offset=%d err (try %d): %s", off, attempt + 1, exc)
-                    await asyncio.sleep(0.4 * (attempt + 1))
-                # Last resort fallback via _bgm_request (tries direct if proxy failed)
                 try:
                     d = await _bgm_request(
                         "GET",
                         "/v0/episodes",
                         params={"subject_id": subject_id, "type": 0, "limit": page_size, "offset": off},
-                        timeout=12.0,
+                        timeout=10.0,
+                        retries=3,
                     )
                     return list(d.get("data") or [])
                 except Exception as exc:
                     logger.warning("Bangumi episodes offset=%d failed for subject %d: %s", off, subject_id, exc)
                     return None
 
-        async with httpx.AsyncClient(
-            timeout=10.0,
-            headers=BGM_HEADERS,
-            follow_redirects=True,
-            proxy=CLASH_PROXY_URL or None,
-        ) as ep_client:
-            extra_pages = await asyncio.gather(*(_fetch_page(ep_client, o) for o in offsets))
-
+        extra_pages = await asyncio.gather(*(_fetch_page(o) for o in offsets))
         for page_batch in extra_pages:
             if page_batch is None:
                 partial_failure = True
@@ -354,21 +434,20 @@ async def fetch_cached_image(raw_url: str) -> tuple[Path, str]:
     if dest.exists() and dest.stat().st_size > 100:
         return dest, mime_map.get(ext, "image/jpeg")
 
-    proxies = [CLASH_PROXY_URL, None] if CLASH_PROXY_URL else [None]
     last_err: Optional[Exception] = None
-    for proxy in proxies:
+    for attempt in range(3):
+        client: Optional[httpx.AsyncClient] = None
         try:
-            async with httpx.AsyncClient(
-                timeout=15.0,
-                follow_redirects=True,
-                headers={"User-Agent": BGM_HEADERS["User-Agent"], "Referer": "https://bgm.tv/"},
-                proxy=proxy,
-            ) as client:
-                resp = await client.get(raw_url)
-                if resp.status_code == 200 and len(resp.content) > 100:
-                    dest.write_bytes(resp.content)
-                    ctype = resp.headers.get("content-type", "").split(";")[0].strip() or mime_map.get(ext, "image/jpeg")
-                    return dest, ctype
+            client = await _get_bgm_client()
+            resp = await client.get(raw_url, headers={"Referer": "https://bgm.tv/"}, timeout=10.0)
+            if resp.status_code == 200 and len(resp.content) > 100:
+                dest.write_bytes(resp.content)
+                ctype = resp.headers.get("content-type", "").split(";")[0].strip() or mime_map.get(ext, "image/jpeg")
+                return dest, ctype
+            last_err = RuntimeError(f"HTTP {resp.status_code}")
         except Exception as exc:
             last_err = exc
-    raise RuntimeError(f"封面拉取失败: {last_err}")
+            if isinstance(exc, (httpx.ConnectError, httpx.RemoteProtocolError, httpx.ReadError)):
+                await _reset_bgm_client(client)
+            await asyncio.sleep(0.25 * (attempt + 1))
+    raise RuntimeError(f"封面拉取失败: {type(last_err).__name__}: {last_err}")

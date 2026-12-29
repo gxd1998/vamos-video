@@ -56,7 +56,10 @@ async def api_anime_calendar(
     refresh: bool = Query(default=False),
     user: dict[str, Any] = Depends(get_current_user),
 ):
-    days = await bangumi.get_calendar(force_refresh=refresh)
+    try:
+        days = await bangumi.get_calendar(force_refresh=refresh)
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=str(exc))
     with db_session() as conn:
         followed_ids = {
             int(r["subject_id"])
@@ -75,7 +78,10 @@ async def api_anime_trending(
     limit: int = Query(default=24, ge=1, le=50),
     user: dict[str, Any] = Depends(get_current_user),
 ):
-    data = await bangumi.get_trending(sort=sort, page=page, limit=limit)
+    try:
+        data = await bangumi.get_trending(sort=sort, page=page, limit=limit)
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=str(exc))
     with db_session() as conn:
         followed_ids = {
             int(r["subject_id"])
@@ -93,7 +99,10 @@ async def api_anime_search(
     limit: int = Query(default=24, ge=1, le=50),
     user: dict[str, Any] = Depends(get_current_user),
 ):
-    data = await bangumi.search_subjects(q, page=page, limit=limit)
+    try:
+        data = await bangumi.search_subjects(q, page=page, limit=limit)
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=str(exc))
     with db_session() as conn:
         followed_ids = {
             int(r["subject_id"])
@@ -121,7 +130,10 @@ async def api_anime_subject_detail(
     refresh: bool = Query(default=False),
     user: dict[str, Any] = Depends(get_current_user),
 ):
-    detail = await bangumi.get_subject_detail(subject_id, force_refresh=refresh)
+    try:
+        detail = await bangumi.get_subject_detail(subject_id, force_refresh=refresh)
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=str(exc))
     with db_session() as conn:
         follow = conn.execute(
             "SELECT * FROM anime_follows WHERE user_id = ? AND subject_id = ?",
