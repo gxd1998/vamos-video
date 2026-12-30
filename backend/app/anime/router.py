@@ -402,26 +402,44 @@ def api_anime_save_progress(body: AnimeProgressBody, user: dict[str, Any] = Depe
     return {"ok": True, "completed": bool(completed)}
 
 
+def _private_source_keys(conn) -> set[str]:
+    rows = conn.execute("SELECT source_key FROM anime_sources WHERE is_private = 1").fetchall()
+    return {str(r["source_key"]) for r in rows if r["source_key"]}
+
+
 @router.get("/continue")
 def api_anime_continue(
     limit: int = Query(default=12, ge=1, le=50),
+    x_private_token: Optional[str] = Header(default=None),
+    pt: Optional[str] = Query(default=None),
     user: dict[str, Any] = Depends(get_current_user),
 ):
+    priv_unlocked = _is_priv_unlocked(user, x_private_token, pt)
     with db_session() as conn:
+        priv_keys = _private_source_keys(conn)
         rows = conn.execute(
             """
             SELECT * FROM anime_progress
             WHERE user_id = ? AND position_sec >= 5
             ORDER BY updated_at DESC
-            LIMIT 60
+            LIMIT 120
             """,
             (user["id"],),
         ).fetchall()
+    priv_subjects: set[int] = set()
+    if priv_keys:
+        for r in rows:
+            if (r["last_source_key"] or "") in priv_keys:
+                priv_subjects.add(int(r["subject_id"]))
+
     seen: set[int] = set()
     items = []
     for r in rows:
         sid = int(r["subject_id"])
         if sid in seen:
+            continue
+        is_priv = sid in priv_subjects
+        if is_priv and not priv_unlocked:
             continue
         seen.add(sid)
         dur = float(r["duration_sec"] or 0)
@@ -439,12 +457,230 @@ def api_anime_continue(
                 "percent": pct,
                 "completed": bool(r["completed"]),
                 "last_source_key": r["last_source_key"],
+                "is_private": is_priv,
                 "updated_at": int(r["updated_at"] or 0),
             }
         )
         if len(items) >= limit:
             break
     return {"items": items}
+
+
+@router.get("/history")
+def api_anime_history(
+    limit: int = Query(default=100, ge=1, le=300),
+    x_private_token: Optional[str] = Header(default=None),
+    pt: Optional[str] = Query(default=None),
+    user: dict[str, Any] = Depends(get_current_user),
+):
+    """Per-user aggregated anime watch history (online Bangumi + local anime library)."""
+    priv_unlocked = _is_priv_unlocked(user, x_private_token, pt)
+    uid = int(user["id"])
+
+    with db_session() as conn:
+        priv_keys = _private_source_keys(conn)
+        online_rows = conn.execute(
+            """
+            SELECT * FROM anime_progress
+            WHERE user_id = ? AND (position_sec >= 2 OR completed = 1)
+            ORDER BY updated_at DESC
+            """,
+            (uid,),
+        ).fetchall()
+        follow_ids = {
+            int(r["subject_id"])
+            for r in conn.execute("SELECT subject_id FROM anime_follows WHERE user_id = ?", (uid,)).fetchall()
+        }
+        cache_counts = {
+            int(r["subject_id"]): int(r["cnt"])
+            for r in conn.execute(
+                "SELECT subject_id, COUNT(*) AS cnt FROM anime_cache_tasks WHERE status = 'done' GROUP BY subject_id"
+            ).fetchall()
+        }
+        local_rows = conn.execute(
+            """
+            SELECT p.*, f.episode_title, f.season_num, f.episode_num, f.duration AS f_duration,
+                   f.thumb_path,
+                   i.id AS item_id, i.title AS item_title, i.is_private,
+                   i.cover_path, i.file_count, i.updated_at AS item_updated_at
+            FROM play_progress p
+            JOIN media_files f ON f.id = p.file_id
+            JOIN media_items i ON i.id = p.item_id
+            WHERE p.user_id = ? AND i.library_key = 'anime'
+              AND (p.position_sec >= 2 OR p.completed = 1)
+              AND (? = 1 OR i.is_private = 0)
+            ORDER BY p.updated_at DESC
+            """,
+            (uid, int(priv_unlocked)),
+        ).fetchall()
+
+    # Aggregate online anime by subject_id (latest watched episode wins)
+    online_latest: dict[int, Any] = {}
+    online_ep_counts: dict[int, int] = {}
+    online_priv_sids: set[int] = set()
+    for r in online_rows:
+        sid = int(r["subject_id"])
+        online_ep_counts[sid] = online_ep_counts.get(sid, 0) + 1
+        if (r["last_source_key"] or "") in priv_keys:
+            online_priv_sids.add(sid)
+        if sid not in online_latest:
+            online_latest[sid] = r
+
+    items: list[dict[str, Any]] = []
+    for sid, r in online_latest.items():
+        is_priv = sid in online_priv_sids
+        if is_priv and not priv_unlocked:
+            continue
+        dur = float(r["duration_sec"] or 0)
+        pos = float(r["position_sec"] or 0)
+        comp = bool(r["completed"])
+        pct = 100.0 if comp else (round(min(100.0, (pos / dur) * 100.0), 1) if dur > 0 else 0.0)
+        items.append(
+            {
+                "kind": "online",
+                "subject_id": sid,
+                "item_id": 0,
+                "file_id": 0,
+                "title": r["subject_title"] or f"Bangumi #{sid}",
+                "cover_url": r["cover_url"] or "",
+                "ep_sort": float(r["ep_sort"]),
+                "ep_title": r["ep_title"] or "",
+                "position_sec": pos,
+                "duration_sec": dur,
+                "percent": pct,
+                "completed": comp,
+                "watched_episodes": online_ep_counts.get(sid, 1),
+                "last_source_key": r["last_source_key"] or "",
+                "last_line_name": r["last_line_name"] or "",
+                "followed": sid in follow_ids,
+                "cached_count": cache_counts.get(sid, 0),
+                "is_private": is_priv,
+                "updated_at": int(r["updated_at"] or 0),
+            }
+        )
+
+    # Aggregate local anime by item_id
+    local_latest: dict[int, Any] = {}
+    local_ep_counts: dict[int, int] = {}
+    for r in local_rows:
+        iid = int(r["item_id"])
+        local_ep_counts[iid] = local_ep_counts.get(iid, 0) + 1
+        if iid not in local_latest:
+            local_latest[iid] = r
+
+    for iid, r in local_latest.items():
+        dur = float(r["f_duration"] or r["duration_sec"] or 0)
+        pos = float(r["position_sec"] or 0)
+        comp = bool(r["completed"])
+        pct = 100.0 if comp else (round(min(100.0, (pos / dur) * 100.0), 1) if dur > 0 else 0.0)
+        cover_url = (
+            f"/api/image/item/{iid}?type=cover&v={r['item_updated_at']}"
+            if r["cover_path"]
+            else (f"/api/image/thumb/{r['file_id']}" if r["thumb_path"] else "")
+        )
+        items.append(
+            {
+                "kind": "local",
+                "subject_id": 0,
+                "item_id": iid,
+                "file_id": int(r["file_id"]),
+                "title": r["item_title"],
+                "cover_url": cover_url,
+                "ep_sort": float(r["episode_num"] or 1),
+                "ep_title": r["episode_title"] or "",
+                "file_count": int(r["file_count"] or 1),
+                "position_sec": pos,
+                "duration_sec": dur,
+                "percent": pct,
+                "completed": comp,
+                "watched_episodes": local_ep_counts.get(iid, 1),
+                "last_source_key": "",
+                "last_line_name": "",
+                "followed": False,
+                "cached_count": 0,
+                "is_private": bool(r["is_private"]),
+                "updated_at": int(r["updated_at"] or 0),
+            }
+        )
+
+    items.sort(key=lambda x: x["updated_at"], reverse=True)
+    items = items[:limit]
+    return {
+        "items": items,
+        "total": len(items),
+        "user": {
+            "id": uid,
+            "username": user.get("username") or "",
+            "display_name": user.get("display_name") or user.get("username") or "",
+        },
+    }
+
+
+@router.delete("/history/online/{subject_id}")
+def api_anime_history_delete_online(subject_id: int, user: dict[str, Any] = Depends(get_current_user)):
+    with db_session() as conn:
+        conn.execute(
+            "DELETE FROM anime_progress WHERE user_id = ? AND subject_id = ?",
+            (user["id"], subject_id),
+        )
+    return {"ok": True}
+
+
+@router.delete("/history/local/{item_id}")
+def api_anime_history_delete_local(item_id: int, user: dict[str, Any] = Depends(get_current_user)):
+    with db_session() as conn:
+        conn.execute(
+            "DELETE FROM play_progress WHERE user_id = ? AND item_id = ?",
+            (user["id"], item_id),
+        )
+    return {"ok": True}
+
+
+@router.delete("/history")
+def api_anime_history_clear(
+    x_private_token: Optional[str] = Header(default=None),
+    pt: Optional[str] = Query(default=None),
+    user: dict[str, Any] = Depends(get_current_user),
+):
+    priv_unlocked = _is_priv_unlocked(user, x_private_token, pt)
+    uid = int(user["id"])
+    with db_session() as conn:
+        if priv_unlocked:
+            cur1 = conn.execute("DELETE FROM anime_progress WHERE user_id = ?", (uid,))
+            cur2 = conn.execute(
+                """
+                DELETE FROM play_progress
+                WHERE user_id = ? AND item_id IN (SELECT id FROM media_items WHERE library_key = 'anime')
+                """,
+                (uid,),
+            )
+        else:
+            priv_keys = _private_source_keys(conn)
+            if priv_keys:
+                placeholders = ",".join("?" for _ in priv_keys)
+                cur1 = conn.execute(
+                    f"""
+                    DELETE FROM anime_progress
+                    WHERE user_id = ? AND subject_id NOT IN (
+                        SELECT DISTINCT subject_id FROM anime_progress
+                        WHERE user_id = ? AND last_source_key IN ({placeholders})
+                    )
+                    """,
+                    (uid, uid, *priv_keys),
+                )
+            else:
+                cur1 = conn.execute("DELETE FROM anime_progress WHERE user_id = ?", (uid,))
+            cur2 = conn.execute(
+                """
+                DELETE FROM play_progress
+                WHERE user_id = ? AND item_id IN (
+                    SELECT id FROM media_items WHERE library_key = 'anime' AND is_private = 0
+                )
+                """,
+                (uid,),
+            )
+        deleted = (cur1.rowcount or 0) + (cur2.rowcount or 0)
+    return {"ok": True, "deleted": deleted}
 
 
 # ---------- AnimeFlow Source Rules Management ----------

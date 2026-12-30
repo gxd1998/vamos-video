@@ -155,6 +155,8 @@
           :local-items="items"
           :external-query="animeSearchQuery"
           :open-subject-request="pendingAnimeSubjectId"
+          :private-unlocked="unlocked"
+          :current-user="currentUser"
           @open-local-item="openDetail"
           @progress-saved="loadAnimeContinue"
           @consumed-subject="pendingAnimeSubjectId = 0"

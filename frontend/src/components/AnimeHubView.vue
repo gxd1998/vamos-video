@@ -9,6 +9,9 @@
         <button class="nav-tab" :class="{ active: subTab === 'follows' }" @click="switchTab('follows')">
           ♥ 我的追番 ({{ follows.length }})
         </button>
+        <button class="nav-tab" :class="{ active: subTab === 'history' }" @click="switchTab('history')">
+          🕒 观看历史 ({{ historyItems.length }})
+        </button>
         <button class="nav-tab" :class="{ active: subTab === 'trending' }" @click="switchTab('trending')">
           🔥 热门排行
         </button>
@@ -114,6 +117,107 @@
               <template v-else>
                 尚未观看<span v-if="f.total_episodes"> · 共 {{ f.total_episodes }} 集</span>
               </template>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 2.5 Watch History (Per-User Aggregated) -->
+    <section v-else-if="subTab === 'history'">
+      <div class="history-top-bar">
+        <div>
+          <strong>{{ currentUser?.display_name || currentUser?.username || '当前账号' }}</strong>
+          <span class="section-sub"> 的专属番剧观看历史 · 共 {{ historyItems.length }} 部</span>
+          <span v-if="!privateUnlocked && currentUser?.can_access_private" class="section-sub">
+            （私密源记录需解锁顶部 🔒 私密后显示）
+          </span>
+        </div>
+        <div style="display:flex;gap:8px;align-items:center">
+          <button class="btn" :disabled="historyBusy" @click="loadHistory">↻ 刷新</button>
+          <button
+            v-if="historyItems.length"
+            class="btn btn-danger-soft"
+            :disabled="historyBusy"
+            @click="clearAllHistory"
+          >
+            🗑 清空历史
+          </button>
+        </div>
+      </div>
+
+      <div v-if="historyBusy && !historyItems.length" class="empty-state">加载观看历史中...</div>
+      <div v-else-if="!historyItems.length" class="empty-state">
+        暂无观看记录。开始播放任意在线或本地番剧后，进度会自动按当前账号记录在这里。
+      </div>
+      <div v-else class="media-grid">
+        <div
+          v-for="h in historyItems"
+          :key="`${h.kind}-${h.kind === 'online' ? h.subject_id : h.item_id}`"
+          class="media-card history-card"
+          @click="openHistoryItem(h)"
+        >
+          <div class="poster-box">
+            <img
+              v-if="h.cover_url"
+              :src="h.kind === 'local' ? withPt(h.cover_url) : h.cover_url"
+              :alt="h.title"
+              loading="lazy"
+            />
+            <div v-else class="poster-placeholder">{{ h.title }}</div>
+
+            <span v-if="h.is_private" class="pill-tl" style="background:rgba(224,93,93,0.9);color:#fff">🔒 私密</span>
+            <span v-else-if="h.kind === 'local'" class="pill-tl">💾 本地</span>
+            <span v-else-if="h.followed" class="pill-tl" style="background:rgba(224,93,93,0.9);color:#fff">♥ 已追</span>
+
+            <button
+              class="history-del-btn"
+              title="删除此部观看记录"
+              @click.stop="removeHistoryItem(h)"
+            >✕</button>
+
+            <span
+              v-if="h.completed"
+              class="pill-br"
+              style="background:rgba(86,194,136,0.9);color:#062816;font-weight:700"
+            >✓ 已看完</span>
+            <span
+              v-else-if="h.cached_count > 0"
+              class="pill-br"
+              style="background:rgba(56,189,248,0.88);color:#062030;font-weight:700"
+            >本地 {{ h.cached_count }} 集</span>
+
+            <div v-if="h.percent > 0" class="progress-bar">
+              <div
+                class="progress-bar-fill"
+                :style="{ width: h.percent + '%', background: h.completed ? '#56c288' : undefined }"
+              ></div>
+            </div>
+          </div>
+
+          <div class="card-body">
+            <div class="card-title">{{ h.title }}</div>
+            <div class="card-meta">
+              <template v-if="h.kind === 'online'">
+                <template v-if="h.completed">
+                  第 {{ formatEp(h.ep_sort) }} 集已看完
+                </template>
+                <template v-else>
+                  看到第 {{ formatEp(h.ep_sort) }} 集 · {{ formatTime(h.position_sec) }}<span v-if="h.duration_sec"> / {{ formatTime(h.duration_sec) }}</span>
+                </template>
+              </template>
+              <template v-else>
+                <template v-if="h.completed">
+                  {{ h.ep_title || `第 ${formatEp(h.ep_sort)} 集` }} 已看完
+                </template>
+                <template v-else>
+                  {{ h.ep_title || `第 ${formatEp(h.ep_sort)} 集` }} · {{ formatTime(h.position_sec) }}
+                </template>
+              </template>
+            </div>
+            <div class="card-meta history-time-row">
+              <span>{{ formatWatchedAt(h.updated_at) }}</span>
+              <span v-if="h.watched_episodes > 1"> · 已看 {{ h.watched_episodes }} 集</span>
             </div>
           </div>
         </div>
@@ -319,17 +423,21 @@ const props = defineProps({
   localItems: { type: Array, default: () => [] },
   externalQuery: { type: String, default: '' },
   openSubjectRequest: { type: Number, default: 0 },
+  privateUnlocked: { type: Boolean, default: false },
+  currentUser: { type: Object, default: null },
 })
 const emit = defineEmits(['open-local-item', 'toast', 'progress-saved', 'consumed-subject'])
 
 const subTab = ref('calendar')
 const busy = ref(false)
+const historyBusy = ref(false)
 
 const calendarDays = ref([])
 const todayWeekday = ((new Date().getDay() + 6) % 7) + 1
 const activeWeekday = ref(todayWeekday)
 
 const follows = ref([])
+const historyItems = ref([])
 const trendingSort = ref('heat')
 const trendingPage = ref(1)
 const trendingItems = ref([])
@@ -359,6 +467,29 @@ const activeCacheCount = computed(() =>
 function formatEp(s) {
   const n = Number(s)
   return Number.isInteger(n) ? String(n) : String(n)
+}
+
+function formatWatchedAt(ts) {
+  const sec = Number(ts || 0)
+  if (!sec) return ''
+  const now = Date.now()
+  const ms = sec * 1000
+  const diffMin = Math.floor((now - ms) / 60000)
+  if (diffMin < 1) return '刚刚'
+  if (diffMin < 60) return `${diffMin} 分钟前`
+  const d = new Date(ms)
+  const today = new Date()
+  const pad = (n) => String(n).padStart(2, '0')
+  const hm = `${pad(d.getHours())}:${pad(d.getMinutes())}`
+  const isSameDay = (a, b) =>
+    a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate()
+  if (isSameDay(d, today)) return `今天 ${hm}`
+  const yesterday = new Date(today.getFullYear(), today.getMonth(), today.getDate() - 1)
+  if (isSameDay(d, yesterday)) return `昨天 ${hm}`
+  if (d.getFullYear() === today.getFullYear()) {
+    return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${hm}`
+  }
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`
 }
 
 function formatBytes(b) {
@@ -398,6 +529,55 @@ async function loadFollows() {
     const res = await apiFetch('/api/anime/follows')
     follows.value = res.items || []
   } catch {}
+}
+
+async function loadHistory() {
+  historyBusy.value = true
+  try {
+    const res = await apiFetch('/api/anime/history?limit=120')
+    historyItems.value = res.items || []
+  } catch (e) {
+    if (subTab.value === 'history') emit('toast', e.message)
+  } finally {
+    historyBusy.value = false
+  }
+}
+
+function openHistoryItem(h) {
+  if (h.kind === 'online' && h.subject_id > 0) {
+    openSubject(h.subject_id)
+  } else if (h.kind === 'local' && h.item_id > 0) {
+    emit('open-local-item', h.item_id)
+  }
+}
+
+async function removeHistoryItem(h) {
+  try {
+    if (h.kind === 'online') {
+      await apiFetch(`/api/anime/history/online/${h.subject_id}`, { method: 'DELETE' })
+    } else {
+      await apiFetch(`/api/anime/history/local/${h.item_id}`, { method: 'DELETE' })
+    }
+    historyItems.value = historyItems.value.filter(
+      (x) => !(x.kind === h.kind && (h.kind === 'online' ? x.subject_id === h.subject_id : x.item_id === h.item_id))
+    )
+    emit('progress-saved')
+    emit('toast', `已移除「${h.title}」的观看记录`)
+  } catch (e) {
+    emit('toast', e.message)
+  }
+}
+
+async function clearAllHistory() {
+  if (!window.confirm('确认清空当前账号的全部番剧观看历史？此操作不影响其他账号和本地缓存文件。')) return
+  try {
+    await apiFetch('/api/anime/history', { method: 'DELETE' })
+    historyItems.value = []
+    emit('progress-saved')
+    emit('toast', '已清空番剧观看历史')
+  } catch (e) {
+    emit('toast', e.message)
+  }
 }
 
 async function loadTrending(sort, page) {
@@ -524,6 +704,7 @@ function switchTab(tab) {
   subTab.value = tab
   if (tab === 'calendar' && !calendarDays.value.length) loadCalendar()
   if (tab === 'follows') loadFollows()
+  if (tab === 'history') loadHistory()
   if (tab === 'trending' && !trendingItems.value.length) loadTrending(trendingSort.value, 1)
   if (tab === 'cache') loadCacheTasks()
 }
@@ -538,12 +719,14 @@ function onStartAnimePlay(payload) {
 
 function onAnimeDataUpdated() {
   loadFollows()
+  loadHistory()
   loadCacheTasks()
   if (calendarDays.value.length) loadCalendar()
 }
 
 function onAnimeProgressSaved() {
   loadFollows()
+  loadHistory()
   emit('progress-saved')
 }
 
@@ -551,6 +734,7 @@ function onAnimePlayerClose() {
   animePlayerState.value = null
   detailModalRef.value?.reload?.()
   loadFollows()
+  loadHistory()
   emit('progress-saved')
 }
 
@@ -577,8 +761,23 @@ watch(
   { immediate: true }
 )
 
+watch(
+  () => props.privateUnlocked,
+  () => {
+    loadHistory()
+  }
+)
+
+watch(
+  () => props.currentUser?.id,
+  () => {
+    loadFollows()
+    loadHistory()
+  }
+)
+
 onMounted(async () => {
-  await Promise.all([loadCalendar(), loadFollows(), loadCacheTasks()])
+  await Promise.all([loadCalendar(), loadFollows(), loadHistory(), loadCacheTasks()])
   cachePollTimer = setInterval(() => {
     if (activeCacheCount.value > 0 || subTab.value === 'cache') {
       loadCacheTasks()
@@ -715,5 +914,63 @@ onBeforeUnmount(() => {
 .cache-actions {
   display: flex;
   gap: 6px;
+}
+.history-top-bar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 12px 16px;
+  margin-bottom: 14px;
+  font-size: 13px;
+}
+.history-card .poster-box {
+  position: relative;
+}
+.history-del-btn {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  background: rgba(9, 11, 16, 0.78);
+  color: #e5e7eb;
+  font-size: 12px;
+  line-height: 1;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  opacity: 0.78;
+  transition: opacity 0.15s, background 0.15s;
+}
+.history-card:hover .history-del-btn {
+  opacity: 1;
+}
+.history-del-btn:hover {
+  background: rgba(224, 93, 93, 0.92);
+  border-color: rgba(224, 93, 93, 0.95);
+  color: #fff;
+}
+.pill-br {
+  position: absolute;
+  right: 8px;
+  bottom: 10px;
+  font-size: 11px;
+  padding: 2px 7px;
+  border-radius: 6px;
+  background: rgba(9, 11, 16, 0.82);
+  color: #fff;
+}
+.history-time-row {
+  margin-top: 2px;
+  font-size: 11px;
+  opacity: 0.75;
 }
 </style>
