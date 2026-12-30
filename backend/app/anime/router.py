@@ -891,6 +891,7 @@ def api_anime_cache_episode_status(
             "progress_pct": 0.0,
             "file_size": 0,
             "task_id": 0,
+            "stream_url": "",
             "source_key": "",
             "auto_cache_on_watch": auto_on,
         }
@@ -901,6 +902,7 @@ def api_anime_cache_episode_status(
         "progress_pct": 100.0 if is_done else float(task.get("progress_pct") or 0.0),
         "file_size": int(task.get("file_size") or 0),
         "task_id": int(task["id"]),
+        "stream_url": f"/api/anime/cache/stream/{task['id']}" if is_done else "",
         "source_key": task.get("source_key") or "",
         "auto_cache_on_watch": auto_on,
     }

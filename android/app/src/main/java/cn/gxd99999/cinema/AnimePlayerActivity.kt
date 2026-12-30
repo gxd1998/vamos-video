@@ -105,12 +105,15 @@ class AnimePlayerActivity : AppCompatActivity() {
 
     private var resolvedStream: AnimeResolvedStream? = null
     private var usingProxy: Boolean = false
+    private var manualForceOnline: Boolean = false
     private var pendingResumeMs: Long = 0L
 
     // Server watch-cache state (blue bar beneath seekbar)
     private var autoCacheOnWatch: Boolean = true
     private var serverCacheStatus: String = "none"
     private var serverCachePct: Double = 0.0
+    private var serverCacheTaskId: Int = 0
+    private var serverCacheStreamUrl: String = ""
     private var watchedPlayMs: Long = 0L
     private var lastTickWallMs: Long = 0L
     private var autoCacheTriggered: Boolean = false
@@ -264,7 +267,13 @@ class AnimePlayerActivity : AppCompatActivity() {
         btnSpeed.setOnClickListener { showSpeedDialog() }
         findViewById<View>(R.id.ap_btn_eps).setOnClickListener { showEpisodesDialog() }
         findViewById<View>(R.id.ap_btn_source).setOnClickListener { showSourceDialog() }
-        btnCache.setOnClickListener { enqueueCurrentCache(silent = false) }
+        btnCache.setOnClickListener {
+            if (serverCacheStatus == "done" && serverCacheTaskId > 0) {
+                switchToLocalCache(serverCacheTaskId, serverCacheStreamUrl)
+            } else {
+                enqueueCurrentCache(silent = false)
+            }
+        }
 
         seekBar.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
             override fun onStartTrackingTouch(sb: SeekBar?) {
@@ -332,7 +341,7 @@ class AnimePlayerActivity : AppCompatActivity() {
         btnCache.visibility = View.VISIBLE
         when {
             isDone -> {
-                btnCache.text = "✓ 已缓本地"
+                btnCache.text = "✓ 切本地播"
                 btnCache.setTextColor(Color.parseColor("#86EFAC"))
             }
             isBusy -> {
@@ -346,6 +355,42 @@ class AnimePlayerActivity : AppCompatActivity() {
         }
     }
 
+    private fun switchToLocalCache(taskId: Int, streamUrl: String) {
+        if (taskId <= 0 || resolvedStream?.mode == "local_cache" || isFinishing) return
+        val exo = player ?: return
+        val resumeMs = exo.currentPosition.coerceAtLeast(0L)
+        val shouldPlay = exo.playWhenReady || exo.isPlaying
+        val relUrl = streamUrl.ifBlank { "/api/anime/cache/stream/$taskId" }
+
+        resolveSerial += 1
+        stopCachePolling()
+        manualForceOnline = false
+        usingProxy = false
+        pendingResumeMs = 0L
+        serverCacheStatus = "done"
+        serverCachePct = 100.0
+        serverCacheTaskId = taskId
+        serverCacheStreamUrl = relUrl
+        resolvedStream = AnimeResolvedStream(
+            mode = "local_cache",
+            isHls = false,
+            directUrl = relUrl,
+            proxyUrl = relUrl,
+            preferProxy = false,
+            sourceKey = activeSourceKey
+        )
+        tvModeBadge.text = "本地缓存秒播"
+        tvStatus.text = "已缓存完成，切换至本地秒播..."
+        renderCacheUi()
+        playResolvedUrl(
+            CinemaApi.fullUrl(this, relUrl),
+            isHls = false,
+            startPositionMs = resumeMs,
+            autoPlay = shouldPlay
+        )
+        Toast.makeText(this, "本集已缓存完成，已自动切换至本地秒播", Toast.LENGTH_SHORT).show()
+    }
+
     private fun fetchEpisodeCacheStatus(expectedSerial: Int) {
         val sid = AnimePlaySession.subjectId
         val ep = currentEp() ?: return
@@ -356,12 +401,19 @@ class AnimePlayerActivity : AppCompatActivity() {
             }.onSuccess { st ->
                 main.post {
                     if (expectedSerial != resolveSerial || isFinishing) return@post
+                    val wasInProgress = serverCacheStatus in listOf("pending", "resolving", "downloading")
                     autoCacheOnWatch = st.autoCacheOnWatch
                     serverCacheStatus = if (st.cached) "done" else st.status
                     serverCachePct = if (st.cached) 100.0 else st.progressPct
+                    serverCacheTaskId = st.taskId
+                    serverCacheStreamUrl = st.streamUrl
                     renderCacheUi()
                     if (st.cached) {
                         stopCachePolling()
+                        val isOnlinePlaying = resolvedStream != null && resolvedStream?.mode != "local_cache"
+                        if (isOnlinePlaying && st.taskId > 0 && (wasInProgress || !manualForceOnline)) {
+                            switchToLocalCache(st.taskId, st.streamUrl)
+                        }
                     } else if (serverCacheStatus in listOf("pending", "resolving", "downloading")) {
                         startCachePolling()
                     } else {
@@ -378,9 +430,12 @@ class AnimePlayerActivity : AppCompatActivity() {
         stopCachePolling()
         resolvedStream = null
         usingProxy = false
+        manualForceOnline = forceOnline
         pendingResumeMs = if (!ep.completed && ep.positionSec > 5) (ep.positionSec * 1000.0).toLong() else 0L
         serverCacheStatus = if (ep.cacheReady) "done" else "none"
         serverCachePct = if (ep.cacheReady) 100.0 else 0.0
+        serverCacheTaskId = 0
+        serverCacheStreamUrl = ""
         watchedPlayMs = 0L
         lastTickWallMs = 0L
         autoCacheTriggered = false
@@ -427,6 +482,14 @@ class AnimePlayerActivity : AppCompatActivity() {
                         stopCachePolling()
                         renderCacheUi()
                         playResolvedUrl(CinemaApi.fullUrl(this, res.directUrl), false)
+                    } else if (!manualForceOnline && serverCacheStatus == "done" && serverCacheTaskId > 0) {
+                        val relUrl = serverCacheStreamUrl.ifBlank { "/api/anime/cache/stream/$serverCacheTaskId" }
+                        resolvedStream = AnimeResolvedStream("local_cache", false, relUrl, relUrl, false, activeSourceKey)
+                        usingProxy = false
+                        tvModeBadge.text = "本地缓存秒播"
+                        stopCachePolling()
+                        renderCacheUi()
+                        playResolvedUrl(CinemaApi.fullUrl(this, relUrl), false)
                     } else {
                         val useProxy = res.preferProxy || res.directUrl.isBlank()
                         usingProxy = useProxy
@@ -447,16 +510,20 @@ class AnimePlayerActivity : AppCompatActivity() {
         }
     }
 
-    private fun playResolvedUrl(url: String, isHls: Boolean) {
+    private fun playResolvedUrl(url: String, isHls: Boolean, startPositionMs: Long = 0L, autoPlay: Boolean = true) {
         val exo = player ?: return
         val builder = MediaItem.Builder().setUri(Uri.parse(url))
         if (isHls) {
             builder.setMimeType(MimeTypes.APPLICATION_M3U8)
         }
-        exo.setMediaItem(builder.build())
+        if (startPositionMs > 0L) {
+            exo.setMediaItem(builder.build(), startPositionMs)
+        } else {
+            exo.setMediaItem(builder.build())
+        }
         exo.playbackParameters = PlaybackParameters(currentSpeed)
         exo.prepare()
-        exo.playWhenReady = true
+        exo.playWhenReady = autoPlay
         scheduleHudHide(true)
     }
 

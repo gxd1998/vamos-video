@@ -809,6 +809,7 @@ object CinemaApi {
             progressPct = o.optDouble("progress_pct", 0.0),
             fileSize = o.optLong("file_size", 0L),
             taskId = o.optInt("task_id", 0),
+            streamUrl = o.optString("stream_url", ""),
             autoCacheOnWatch = o.optBoolean("auto_cache_on_watch", true)
         )
     }

@@ -55,9 +55,9 @@
           v-if="playMode !== 'local_cache'"
           class="hud-btn"
           :class="{ 'hud-btn-cached': serverCacheStatus === 'done', 'hud-btn-caching': isServerCaching }"
-          :disabled="cachingThis || isServerCaching || serverCacheStatus === 'done'"
+          :disabled="cachingThis || isServerCaching"
           @click="cacheCurrentEpisode"
-          title="将本集缓存到服务器 /data/vamos-cinema/AnimeFlow（边看边缓满15秒也会自动触发）"
+          :title="serverCacheStatus === 'done' ? '本集已缓存到本地，点击切换本地秒播' : '将本集缓存到服务器 /data/vamos-cinema/AnimeFlow（边看边缓满15秒也会自动触发）'"
         >
           {{ cacheBtnLabel }}
         </button>
@@ -262,12 +262,18 @@ const usingProxy = ref(false)
 const autoCacheOnWatch = ref(true)
 const serverCacheStatus = ref('none') // 'none' | 'pending' | 'resolving' | 'downloading' | 'done' | 'failed' | 'cancelled'
 const serverCachePct = ref(0)
+const serverCacheTaskId = ref(0)
+const serverCacheStreamUrl = ref('')
 
 let hlsInstance = null
 let hideTimer = null
 let cachePollTimer = null
 let lastSavedAt = 0
 let pendingResumeSec = 0
+let pendingExactResumeSec = null
+let pendingAutoPlay = true
+let manualForceOnline = false
+let switchingToLocal = false
 let resolveSerial = 0
 let watchedPlaySec = 0
 let lastPlayTickMs = 0
@@ -342,7 +348,7 @@ const displayCacheBarPct = computed(() => {
   return 0
 })
 const cacheBtnLabel = computed(() => {
-  if (serverCacheStatus.value === 'done') return '✓ 已缓本地'
+  if (serverCacheStatus.value === 'done') return '✓ 切本地播'
   if (isServerCaching.value) return `↓ 缓存中 ${Math.round(serverCachePct.value || 0)}%`
   if (cachingThis.value) return '加入中...'
   return '↓ 缓存本集'
@@ -394,7 +400,7 @@ function destroyHls() {
   }
 }
 
-function attachMediaUrl(url, isHls, allowFallbackToProxy) {
+function attachMediaUrl(url, isHls, allowFallbackToProxy, { autoPlay = true, waitSeekBeforePlay = false } = {}) {
   destroyHls()
   const v = videoEl.value
   if (!v || !url) return
@@ -413,7 +419,9 @@ function attachMediaUrl(url, isHls, allowFallbackToProxy) {
       hls.attachMedia(v)
       hls.on(Hls.Events.MANIFEST_PARSED, () => {
         v.playbackRate = playbackRate.value
-        v.play().catch(() => {})
+        if (autoPlay && !waitSeekBeforePlay) {
+          v.play().catch(() => {})
+        }
       })
       hls.on(Hls.Events.ERROR, (_evt, data) => {
         if (!data.fatal) return
@@ -429,13 +437,62 @@ function attachMediaUrl(url, isHls, allowFallbackToProxy) {
       })
     } else if (v.canPlayType('application/vnd.apple.mpegurl')) {
       v.src = url
-      v.play().catch(() => {})
+      if (autoPlay && !waitSeekBeforePlay) v.play().catch(() => {})
     } else {
       errorMsg.value = '当前浏览器不支持 HLS 播放'
     }
   } else {
     v.src = url
-    v.play().catch(() => {})
+    if (autoPlay && !waitSeekBeforePlay) {
+      v.play().catch(() => {})
+    } else {
+      v.load()
+    }
+  }
+}
+
+function switchToLocalCache(taskId, streamUrl = '', { silent = false } = {}) {
+  if (!taskId || playMode.value === 'local_cache' || switchingToLocal) return
+  const localUrl = streamUrl || `/api/anime/cache/stream/${taskId}`
+  const v = videoEl.value
+  const resumeSec = Math.max(v?.currentTime || 0, currentTime.value || 0)
+  const shouldPlay = v ? (!v.paused && !v.ended) : true
+  const prevResolved = resolvedInfo.value
+
+  switchingToLocal = true
+  try {
+    resolveSerial += 1
+    stopCachePolling()
+    resolving.value = false
+    manualForceOnline = false
+    playMode.value = 'local_cache'
+    usingProxy.value = false
+    serverCacheStatus.value = 'done'
+    serverCachePct.value = 100
+    serverCacheTaskId.value = taskId
+    serverCacheStreamUrl.value = localUrl
+    resolvedInfo.value = {
+      ...(prevResolved || {}),
+      mode: 'local_cache',
+      is_hls: false,
+      direct_url: localUrl,
+      proxy_url: localUrl,
+      prefer_proxy: false,
+      task_id: taskId,
+    }
+    pendingResumeSec = 0
+    pendingExactResumeSec = resumeSec > 0.2 ? resumeSec : null
+    pendingAutoPlay = shouldPlay
+    statusText.value = '已缓存完成，切换至本地秒播...'
+    attachMediaUrl(localUrl, false, false, {
+      autoPlay: shouldPlay,
+      waitSeekBeforePlay: pendingExactResumeSec !== null,
+    })
+    if (!silent) {
+      emit('toast', '本集已缓存完成，已自动切换至本地秒播')
+    }
+  } finally {
+    switchingToLocal = false
   }
 }
 
@@ -455,9 +512,13 @@ async function fetchEpisodeCacheStatus(expectedSerial = resolveSerial) {
       `/api/anime/cache/episode?subject_id=${encodeURIComponent(sid)}&ep_sort=${encodeURIComponent(ep.sort)}`
     )
     if (expectedSerial !== resolveSerial) return
+    const prevStatus = serverCacheStatus.value
+    const wasInProgress = ['pending', 'resolving', 'downloading'].includes(prevStatus)
     autoCacheOnWatch.value = res.auto_cache_on_watch !== false
     serverCacheStatus.value = res.cached ? 'done' : (res.status || 'none')
     serverCachePct.value = res.cached ? 100 : Number(res.progress_pct || 0)
+    serverCacheTaskId.value = Number(res.task_id || 0)
+    serverCacheStreamUrl.value = res.stream_url || (res.task_id ? `/api/anime/cache/stream/${res.task_id}` : '')
     if (res.cached) {
       if (ep.cache) {
         ep.cache.ready = true
@@ -468,6 +529,10 @@ async function fetchEpisodeCacheStatus(expectedSerial = resolveSerial) {
       }
       stopCachePolling()
       emit('cached-enqueued')
+      const isOnlinePlaying = playMode.value === 'proxy' || playMode.value === 'direct'
+      if (isOnlinePlaying && serverCacheTaskId.value > 0 && (wasInProgress || !manualForceOnline)) {
+        switchToLocalCache(serverCacheTaskId.value, serverCacheStreamUrl.value)
+      }
     } else if (['pending', 'resolving', 'downloading'].includes(serverCacheStatus.value)) {
       startCachePolling(expectedSerial)
     } else {
@@ -500,8 +565,15 @@ async function resolveAndPlay(opts = {}) {
   totalDuration.value = 0
   bufferedPct.value = 0
   resolvedInfo.value = null
+  playMode.value = ''
+  usingProxy.value = false
+  manualForceOnline = Boolean(opts.forceOnline)
+  pendingExactResumeSec = null
+  pendingAutoPlay = true
   serverCacheStatus.value = ep.cache?.ready ? 'done' : 'none'
   serverCachePct.value = ep.cache?.ready ? 100 : 0
+  serverCacheTaskId.value = 0
+  serverCacheStreamUrl.value = ''
   watchedPlaySec = 0
   lastPlayTickMs = 0
   autoCacheTriggered = false
@@ -542,9 +614,23 @@ async function resolveAndPlay(opts = {}) {
       usingProxy.value = false
       serverCacheStatus.value = 'done'
       serverCachePct.value = 100
+      if (res.task_id) {
+        serverCacheTaskId.value = Number(res.task_id)
+        serverCacheStreamUrl.value = res.direct_url || `/api/anime/cache/stream/${res.task_id}`
+      }
       stopCachePolling()
       statusText.value = '缓冲本地缓存...'
       attachMediaUrl(res.direct_url, false, false)
+      return
+    }
+
+    if (!manualForceOnline && serverCacheStatus.value === 'done' && serverCacheTaskId.value > 0) {
+      const localUrl = serverCacheStreamUrl.value || `/api/anime/cache/stream/${serverCacheTaskId.value}`
+      playMode.value = 'local_cache'
+      usingProxy.value = false
+      stopCachePolling()
+      statusText.value = '缓冲本地缓存...'
+      attachMediaUrl(localUrl, false, false)
       return
     }
 
@@ -630,6 +716,10 @@ async function enqueueCurrentEpisodeCache({ silent = false } = {}) {
 }
 
 function cacheCurrentEpisode() {
+  if (serverCacheStatus.value === 'done' && serverCacheTaskId.value > 0) {
+    switchToLocalCache(serverCacheTaskId.value, serverCacheStreamUrl.value)
+    return
+  }
   enqueueCurrentEpisodeCache({ silent: false })
 }
 
@@ -668,6 +758,23 @@ function onLoadedMetadata() {
     totalDuration.value = v.duration
   }
   v.playbackRate = playbackRate.value
+  if (pendingExactResumeSec !== null) {
+    const targetSec = totalDuration.value
+      ? Math.min(pendingExactResumeSec, Math.max(0, totalDuration.value - 0.5))
+      : pendingExactResumeSec
+    if (targetSec > 0.2) {
+      v.currentTime = targetSec
+    }
+    const shouldPlay = pendingAutoPlay
+    pendingExactResumeSec = null
+    pendingAutoPlay = true
+    if (shouldPlay) {
+      v.play().catch(() => {})
+    } else {
+      buffering.value = false
+    }
+    return
+  }
   if (pendingResumeSec > 5 && (!totalDuration.value || pendingResumeSec < totalDuration.value - 15)) {
     v.currentTime = pendingResumeSec
   }

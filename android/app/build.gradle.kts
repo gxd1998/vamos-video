@@ -20,8 +20,8 @@ android {
         applicationId = "cn.gxd99999.cinema"
         minSdk = 24
         targetSdk = 35
-        versionCode = 15
-        versionName = "1.1.2"
+        versionCode = 16
+        versionName = "1.1.3"
     }
 
     signingConfigs {

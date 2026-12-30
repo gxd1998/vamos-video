@@ -282,5 +282,6 @@ data class AnimeEpisodeCacheStatus(
     val progressPct: Double,
     val fileSize: Long,
     val taskId: Int,
+    val streamUrl: String = "",
     val autoCacheOnWatch: Boolean
 )
