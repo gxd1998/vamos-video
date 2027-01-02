@@ -13,12 +13,18 @@ object Prefs {
     private const val KEY_CUSTOM_URL = "custom_url"
     private const val KEY_UI_MODE = "ui_mode" // auto | phone | tv
     private const val KEY_WAN_QUALITY = "wan_quality" // 720p | 480p | 360p | original
-    private const val KEY_FEED_LIBS = "feed_libs" // comma-separated keys, empty = all visible
+    private const val KEY_FEED_LIBS = "feed_libs"
     private const val KEY_FEED_SHUFFLE = "feed_shuffle"
-    private const val KEY_COMIC_MODE = "comic_mode" // scroll | paged
-    private const val KEY_LAST_LIVE_ID = "last_live_id"
+    private const val KEY_COMIC_MODE = "comic_mode"
 
-    const val DEFAULT_LAN_URL = "http://192.168.1.6:8095"
+    // Multi-user session prefs
+    private const val KEY_AUTH_TOKEN = "auth_token"
+    private const val KEY_AUTH_USER = "auth_user"
+    private const val KEY_AUTH_DISPLAY = "auth_display"
+    private const val KEY_AUTH_ADMIN = "auth_is_admin"
+    private const val KEY_AUTH_CAN_PRIVATE = "auth_can_private"
+
+    const val DEFAULT_LAN_URL = "http://100.88.90.66:8095"
     const val DEFAULT_WAN_URL = "https://video.gxd99999.cn"
     const val DEFAULT_TAILSCALE_URL = "http://100.88.90.66:8095"
 
@@ -33,6 +39,46 @@ object Prefs {
     }
 
     private fun sp(ctx: Context) = ctx.getSharedPreferences(FILE_NAME, Context.MODE_PRIVATE)
+
+    // ---------- Multi-User Auth Session ----------
+
+    fun getAuthToken(ctx: Context): String = sp(ctx).getString(KEY_AUTH_TOKEN, "") ?: ""
+
+    fun getAuthUsername(ctx: Context): String = sp(ctx).getString(KEY_AUTH_USER, "") ?: ""
+
+    fun getAuthDisplayName(ctx: Context): String {
+        val d = sp(ctx).getString(KEY_AUTH_DISPLAY, "") ?: ""
+        return d.ifBlank { getAuthUsername(ctx) }
+    }
+
+    fun isAdmin(ctx: Context): Boolean = sp(ctx).getBoolean(KEY_AUTH_ADMIN, false)
+
+    fun canAccessPrivate(ctx: Context): Boolean = sp(ctx).getBoolean(KEY_AUTH_CAN_PRIVATE, false)
+
+    fun saveAuthSession(ctx: Context, user: AuthUser, token: String? = null) {
+        val ed = sp(ctx).edit()
+            .putString(KEY_AUTH_USER, user.username)
+            .putString(KEY_AUTH_DISPLAY, user.displayName)
+            .putBoolean(KEY_AUTH_ADMIN, user.isAdmin)
+            .putBoolean(KEY_AUTH_CAN_PRIVATE, user.canAccessPrivate)
+        if (!token.isNullOrBlank()) {
+            ed.putString(KEY_AUTH_TOKEN, token)
+        }
+        ed.apply()
+    }
+
+    fun clearAuth(ctx: Context) {
+        lockPrivate()
+        sp(ctx).edit()
+            .remove(KEY_AUTH_TOKEN)
+            .remove(KEY_AUTH_USER)
+            .remove(KEY_AUTH_DISPLAY)
+            .remove(KEY_AUTH_ADMIN)
+            .remove(KEY_AUTH_CAN_PRIVATE)
+            .apply()
+    }
+
+    // ---------- Network & Server URL ----------
 
     private fun normalize(url: String): String {
         val trimmed = url.trim().trimEnd('/')
@@ -57,6 +103,13 @@ object Prefs {
 
     fun setWanUrl(ctx: Context, url: String) {
         sp(ctx).edit().putString(KEY_WAN_URL, normalize(url)).apply()
+    }
+
+    fun resetLanWanDefaults(ctx: Context) {
+        sp(ctx).edit()
+            .putString(KEY_LAN_URL, DEFAULT_LAN_URL)
+            .putString(KEY_WAN_URL, DEFAULT_WAN_URL)
+            .apply()
     }
 
     fun setCustomUrl(ctx: Context, url: String) {
@@ -130,12 +183,6 @@ object Prefs {
 
     fun setComicMode(ctx: Context, mode: String) {
         sp(ctx).edit().putString(KEY_COMIC_MODE, mode).apply()
-    }
-
-    fun getLastLiveChannelId(ctx: Context): Int = sp(ctx).getInt(KEY_LAST_LIVE_ID, 1)
-
-    fun setLastLiveChannelId(ctx: Context, id: Int) {
-        sp(ctx).edit().putInt(KEY_LAST_LIVE_ID, id).apply()
     }
 
     fun isTvMode(ctx: Context): Boolean {

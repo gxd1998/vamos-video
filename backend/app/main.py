@@ -10,21 +10,29 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Optional
 
-from fastapi import FastAPI, File, Header, HTTPException, Query, Request, UploadFile
+from fastapi import Depends, FastAPI, File, Header, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, PlainTextResponse, Response, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
+from .anime import bangumi as anime_bangumi
+from .anime import proxy as anime_proxy
+from .anime.downloader import cache_manager
+from .anime.router import get_current_user, require_admin, router as anime_router
+from .anime.sniffer import sniffer
 from .comics import get_comic_scan_status, read_comic_page, scan_comics_library, trigger_comic_scan_async
-from .config import COMIC_AUTO_SCAN_INTERVAL_SEC, COMIC_ROOTS, COVERS_DIR, LIB_BY_KEY, LIVE_M3U_PATH, MEDIA_ROOT, WEB_DIR
-from .livetv import (
-    fetch_remote_m3u,
-    is_url_allowed_for_proxy,
-    load_live_channels,
-    register_dynamic_host,
-    rewrite_m3u8_for_proxy,
-    save_live_m3u,
+from .config import (
+    ANIME_AUTO_CACHE_INTERVAL_SEC,
+    ANIME_CACHE_DIR,
+    ANIME_CACHE_MAX_GB,
+    CLASH_PROXY_URL,
+    COMIC_AUTO_SCAN_INTERVAL_SEC,
+    COMIC_ROOTS,
+    COVERS_DIR,
+    LIB_BY_KEY,
+    MEDIA_ROOT,
+    WEB_DIR,
 )
 from .db import db_session, get_setting, init_db, set_setting
 from .media_utils import (
@@ -38,8 +46,30 @@ from .media_utils import (
     iter_file_range,
     shift_vtt_timestamps,
 )
-from .scanner import get_scan_status, trigger_scan_async
-from .security import change_pin, ensure_security_settings, is_private_unlocked, issue_private_token, verify_pin
+from .scanner import (
+    get_all_library_meta,
+    get_scan_status,
+    list_custom_libraries,
+    resolve_media_path,
+    trigger_scan_async,
+)
+from .security import (
+    SESSION_COOKIE_NAME,
+    SESSION_TTL_SECONDS,
+    authenticate_user,
+    change_own_password,
+    change_pin,
+    create_session,
+    create_user,
+    delete_session,
+    delete_user,
+    ensure_security_settings,
+    is_private_unlocked,
+    issue_private_token,
+    list_users,
+    update_user,
+    verify_pin,
+)
 from .tmdb import download_tmdb_image, search_tmdb
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s [%(name)s] %(message)s")
@@ -55,6 +85,7 @@ async def lifespan(_app: FastAPI):
     check_vaapi_available()
     trigger_scan_async(generate_thumbs=True)
     trigger_comic_scan_async()
+    cache_manager.start()
 
     stop_evt = asyncio.Event()
 
@@ -68,15 +99,33 @@ async def lifespan(_app: FastAPI):
                 logger.info("Scheduled hourly comic scan triggered")
                 trigger_comic_scan_async()
 
+    async def _anime_auto_cache_loop():
+        interval = max(600, ANIME_AUTO_CACHE_INTERVAL_SEC)
+        while not stop_evt.is_set():
+            try:
+                await asyncio.wait_for(stop_evt.wait(), timeout=interval)
+                break
+            except asyncio.TimeoutError:
+                try:
+                    await cache_manager.check_auto_cache_updates()
+                except Exception as exc:
+                    logger.warning("Scheduled anime auto-cache loop warning: %s", exc)
+
     auto_scan_task = asyncio.create_task(_hourly_comic_scan_loop())
+    auto_cache_task = asyncio.create_task(_anime_auto_cache_loop())
     try:
         yield
     finally:
         stop_evt.set()
         auto_scan_task.cancel()
+        auto_cache_task.cancel()
+        await cache_manager.stop()
+        await sniffer.close()
+        await anime_bangumi.close_clients()
+        await anime_proxy.close_clients()
 
 
-app = FastAPI(title="方隅影院 Vamos Cinema", version="1.0.0", lifespan=lifespan)
+app = FastAPI(title="方隅影院 Vamos Cinema", version="2.0.0", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -86,8 +135,12 @@ app.add_middleware(
     expose_headers=["Content-Range", "Accept-Ranges", "Content-Length"],
 )
 
+app.include_router(anime_router)
 
-def _unlocked(x_private_token: Optional[str] = None, pt: Optional[str] = None) -> bool:
+
+def _unlocked(user: dict[str, Any], x_private_token: Optional[str] = None, pt: Optional[str] = None) -> bool:
+    if not user.get("can_access_private"):
+        return False
     return is_private_unlocked(x_private_token or pt)
 
 
@@ -158,7 +211,6 @@ def _serialize_file(row: Any, progress_row: Optional[Any] = None, pt: Optional[s
             }
         )
 
-    # Disambiguate duplicate subtitle labels (e.g. multiple untitled chi PGS tracks)
     label_totals: dict[str, int] = {}
     for sub in subtitles:
         lbl = sub["label"]
@@ -213,14 +265,20 @@ def _serialize_file(row: Any, progress_row: Optional[Any] = None, pt: Optional[s
     }
 
 
-def _serialize_item(row: Any, progress_info: Optional[dict[str, Any]] = None, pt: Optional[str] = None) -> dict[str, Any]:
+def _serialize_item(
+    row: Any,
+    progress_info: Optional[dict[str, Any]] = None,
+    pt: Optional[str] = None,
+    lib_meta: Optional[dict[str, dict[str, Any]]] = None,
+) -> dict[str, Any]:
     q = f"&pt={pt}" if pt else ""
     q_only = f"?pt={pt}" if pt else ""
-    lib = LIB_BY_KEY.get(row["library_key"])
+    meta_map = lib_meta if lib_meta is not None else get_all_library_meta()
+    lib = meta_map.get(row["library_key"])
     return {
         "id": row["id"],
         "library_key": row["library_key"],
-        "library_label": lib.label if lib else row["library_key"],
+        "library_label": lib["label"] if lib else row["library_key"],
         "kind": row["kind"],
         "is_private": bool(row["is_private"]),
         "title": row["title"],
@@ -241,6 +299,135 @@ def _serialize_item(row: Any, progress_info: Optional[dict[str, Any]] = None, pt
     }
 
 
+# ---------- Auth & Multi-User Accounts ----------
+
+class LoginBody(BaseModel):
+    username: str
+    password: str
+
+
+class ChangePasswordBody(BaseModel):
+    old_password: str
+    new_password: str
+
+
+class AdminCreateUserBody(BaseModel):
+    username: str
+    password: str
+    display_name: str = ""
+    role: str = "member"
+    can_access_private: bool = False
+
+
+class AdminUpdateUserBody(BaseModel):
+    display_name: Optional[str] = None
+    password: Optional[str] = None
+    can_access_private: Optional[bool] = None
+    is_active: Optional[bool] = None
+
+
+@app.post("/api/auth/login")
+def api_auth_login(body: LoginBody, request: Request):
+    user = authenticate_user(body.username, body.password)
+    if not user:
+        raise HTTPException(status_code=401, detail="用户名或密码错误")
+    token, expires_at = create_session(user["id"], request.headers.get("user-agent", ""))
+    resp = JSONResponse({"ok": True, "user": user, "token": token, "expires_at": expires_at})
+    is_https = request.headers.get("x-forwarded-proto") == "https" or request.url.scheme == "https"
+    resp.set_cookie(
+        key=SESSION_COOKIE_NAME,
+        value=token,
+        max_age=SESSION_TTL_SECONDS,
+        httponly=True,
+        samesite="lax",
+        secure=is_https,
+        path="/",
+    )
+    return resp
+
+
+@app.post("/api/auth/logout")
+def api_auth_logout(request: Request):
+    token = request.cookies.get(SESSION_COOKIE_NAME)
+    if not token:
+        auth = request.headers.get("authorization") or ""
+        if auth.lower().startswith("bearer "):
+            token = auth[7:].strip()
+    delete_session(token)
+    resp = JSONResponse({"ok": True})
+    resp.delete_cookie(key=SESSION_COOKIE_NAME, path="/")
+    return resp
+
+
+@app.get("/api/auth/me")
+def api_auth_me(user: dict[str, Any] = Depends(get_current_user)):
+    return {"authenticated": True, "user": user}
+
+
+@app.post("/api/auth/password")
+def api_auth_change_password(
+    body: ChangePasswordBody,
+    user: dict[str, Any] = Depends(get_current_user),
+):
+    try:
+        ok = change_own_password(user["id"], body.old_password, body.new_password)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    if not ok:
+        raise HTTPException(status_code=403, detail="原密码错误")
+    return {"ok": True}
+
+
+@app.get("/api/admin/users")
+def api_admin_list_users(user: dict[str, Any] = Depends(require_admin)):
+    return {"users": list_users()}
+
+
+@app.post("/api/admin/users")
+def api_admin_create_user(body: AdminCreateUserBody, user: dict[str, Any] = Depends(require_admin)):
+    try:
+        created = create_user(
+            username=body.username,
+            password=body.password,
+            display_name=body.display_name,
+            role=body.role,
+            can_access_private=body.can_access_private,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    return {"ok": True, "user": created}
+
+
+@app.put("/api/admin/users/{user_id}")
+def api_admin_update_user(
+    user_id: int,
+    body: AdminUpdateUserBody,
+    user: dict[str, Any] = Depends(require_admin),
+):
+    try:
+        updated = update_user(
+            user_id,
+            display_name=body.display_name,
+            password=body.password,
+            can_access_private=body.can_access_private,
+            is_active=body.is_active,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    return {"ok": True, "user": updated}
+
+
+@app.delete("/api/admin/users/{user_id}")
+def api_admin_delete_user(user_id: int, user: dict[str, Any] = Depends(require_admin)):
+    if user_id == user["id"]:
+        raise HTTPException(status_code=400, detail="不能删除当前登录账号")
+    try:
+        delete_user(user_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    return {"ok": True}
+
+
 # ---------- Health & Scan ----------
 
 def _combined_scan_status() -> dict[str, Any]:
@@ -256,7 +443,7 @@ def api_health():
     return {
         "ok": True,
         "name": "方隅影院",
-        "version": "1.0.2",
+        "version": "2.0.0",
         "hw_accel": get_hw_accel_mode(),
         "nvenc": check_nvenc_available(),
         "vaapi": check_vaapi_available(),
@@ -265,14 +452,14 @@ def api_health():
 
 
 @app.post("/api/scan")
-def api_trigger_scan():
+def api_trigger_scan(user: dict[str, Any] = Depends(require_admin)):
     started = trigger_scan_async(generate_thumbs=True)
     trigger_comic_scan_async()
     return {"started": started, "status": _combined_scan_status()}
 
 
 @app.get("/api/scan/status")
-def api_scan_status():
+def api_scan_status(user: dict[str, Any] = Depends(get_current_user)):
     return _combined_scan_status()
 
 
@@ -289,10 +476,13 @@ class ChangePinBody(BaseModel):
 
 class SettingsBody(BaseModel):
     tmdb_api_key: Optional[str] = None
+    anime_auto_cache_on_watch: Optional[bool] = None
 
 
 @app.post("/api/private/unlock")
-def api_private_unlock(body: UnlockBody):
+def api_private_unlock(body: UnlockBody, user: dict[str, Any] = Depends(get_current_user)):
+    if not user.get("can_access_private"):
+        raise HTTPException(status_code=403, detail="当前账号无权访问私密片库")
     if not verify_pin(body.pin):
         raise HTTPException(status_code=403, detail="PIN 码错误")
     token, expires_at = issue_private_token()
@@ -303,12 +493,13 @@ def api_private_unlock(body: UnlockBody):
 def api_private_status(
     x_private_token: Optional[str] = Header(default=None),
     pt: Optional[str] = Query(default=None),
+    user: dict[str, Any] = Depends(get_current_user),
 ):
-    return {"unlocked": _unlocked(x_private_token, pt)}
+    return {"unlocked": _unlocked(user, x_private_token, pt), "can_access_private": bool(user.get("can_access_private"))}
 
 
 @app.post("/api/private/pin")
-def api_change_pin(body: ChangePinBody):
+def api_change_pin(body: ChangePinBody, user: dict[str, Any] = Depends(require_admin)):
     try:
         ok = change_pin(body.old_pin, body.new_pin)
     except ValueError as exc:
@@ -319,23 +510,30 @@ def api_change_pin(body: ChangePinBody):
 
 
 @app.get("/api/settings")
-def api_get_settings():
+def api_get_settings(user: dict[str, Any] = Depends(get_current_user)):
     with db_session() as conn:
         tmdb_key = get_setting(conn, "tmdb_api_key", "")
+        auto_cache_watch = get_setting(conn, "anime_auto_cache_on_watch", "1") != "0"
     return {
         "has_tmdb_key": bool(tmdb_key),
         "hw_accel": get_hw_accel_mode(),
         "nvenc": check_nvenc_available(),
         "vaapi": check_vaapi_available(),
         "media_root": str(MEDIA_ROOT),
+        "anime_cache_dir": str(ANIME_CACHE_DIR),
+        "anime_cache_max_gb": ANIME_CACHE_MAX_GB,
+        "anime_auto_cache_on_watch": auto_cache_watch,
+        "clash_proxy": CLASH_PROXY_URL,
     }
 
 
 @app.put("/api/settings")
-def api_update_settings(body: SettingsBody):
+def api_update_settings(body: SettingsBody, user: dict[str, Any] = Depends(require_admin)):
     with db_session() as conn:
         if body.tmdb_api_key is not None:
             set_setting(conn, "tmdb_api_key", body.tmdb_api_key.strip())
+        if body.anime_auto_cache_on_watch is not None:
+            set_setting(conn, "anime_auto_cache_on_watch", "1" if body.anime_auto_cache_on_watch else "0")
     return {"ok": True}
 
 
@@ -345,8 +543,11 @@ def api_update_settings(body: SettingsBody):
 def api_libraries(
     x_private_token: Optional[str] = Header(default=None),
     pt: Optional[str] = Query(default=None),
+    user: dict[str, Any] = Depends(get_current_user),
 ):
-    unlocked = _unlocked(x_private_token, pt)
+    unlocked = _unlocked(user, x_private_token, pt)
+    lib_meta = get_all_library_meta()
+    custom_libs = list_custom_libraries(only_enabled=True)
     with db_session() as conn:
         rows = conn.execute(
             """
@@ -358,25 +559,65 @@ def api_libraries(
             (int(unlocked),),
         ).fetchall()
 
-    counts = {r["library_key"]: (r["item_count"], r["file_count"] or 0, bool(r["is_private"])) for r in rows}
+    counts: dict[str, tuple[int, int, bool]] = {}
+    for r in rows:
+        k = r["library_key"]
+        prev_ic, prev_fc, prev_priv = counts.get(k, (0, 0, False))
+        counts[k] = (prev_ic + int(r["item_count"] or 0), prev_fc + int(r["file_count"] or 0), prev_priv or bool(r["is_private"]))
+
     ordered_keys = ["movie", "anime"] + (["fc2", "jaav"] if unlocked else [])
+    for cl in custom_libs:
+        if cl["lib_key"] not in ordered_keys:
+            if not cl["is_private"] or unlocked:
+                ordered_keys.append(cl["lib_key"])
     for k in counts:
         if k not in ordered_keys:
             ordered_keys.append(k)
 
     libs = []
     for k in ordered_keys:
+        meta = lib_meta.get(k)
+        if k == "anime" and k not in counts:
+            ld = LIB_BY_KEY["anime"]
+            libs.append(
+                {
+                    "key": ld.key,
+                    "label": ld.label,
+                    "kind": ld.kind,
+                    "is_private": False,
+                    "item_count": 0,
+                    "file_count": 0,
+                }
+            )
+            continue
         if k not in counts:
+            if meta and not meta.get("is_builtin") and meta.get("enabled"):
+                is_priv = bool(meta["is_private"])
+                if is_priv and not unlocked:
+                    continue
+                libs.append(
+                    {
+                        "key": k,
+                        "label": meta["label"],
+                        "kind": meta["kind"],
+                        "is_private": is_priv,
+                        "item_count": 0,
+                        "file_count": 0,
+                    }
+                )
             continue
         ic, fc, is_priv = counts[k]
+        if meta and not meta.get("is_builtin"):
+            if not meta.get("enabled"):
+                continue
+            is_priv = bool(meta["is_private"])
         if is_priv and not unlocked:
             continue
-        ld = LIB_BY_KEY.get(k)
         libs.append(
             {
                 "key": k,
-                "label": ld.label if ld else k,
-                "kind": ld.kind if ld else "movie",
+                "label": meta["label"] if meta else k,
+                "kind": meta["kind"] if meta else "movie",
                 "is_private": is_priv,
                 "item_count": ic,
                 "file_count": fc,
@@ -385,14 +626,229 @@ def api_libraries(
     return {"unlocked": unlocked, "libraries": libs}
 
 
+# ---------- Admin Custom Media Directories ----------
+
+class MediaLibraryCreateBody(BaseModel):
+    label: str
+    root_path: str
+    kind: str = "movie"  # movie | series | clip
+    is_private: bool = False
+    enabled: bool = True
+
+
+class MediaLibraryUpdateBody(BaseModel):
+    label: Optional[str] = None
+    root_path: Optional[str] = None
+    kind: Optional[str] = None
+    is_private: Optional[bool] = None
+    enabled: Optional[bool] = None
+
+
+@app.get("/api/admin/fs/browse")
+def api_admin_browse_dir(
+    path: str = Query(default="/data"),
+    user: dict[str, Any] = Depends(require_admin),
+):
+    raw = (path or "/").strip() or "/"
+    target = Path(raw)
+    if not target.is_absolute():
+        raise HTTPException(status_code=400, detail="请输入绝对路径（如 /data）")
+    try:
+        resolved = target.resolve()
+    except OSError as exc:
+        raise HTTPException(status_code=400, detail=f"无效路径: {exc}")
+    if not resolved.exists() or not resolved.is_dir():
+        raise HTTPException(status_code=404, detail=f"目录不存在：{resolved}")
+    subdirs = []
+    try:
+        for entry in sorted(resolved.iterdir(), key=lambda p: p.name.lower()):
+            if entry.name.startswith("."):
+                continue
+            try:
+                if entry.is_dir():
+                    subdirs.append({"name": entry.name, "path": str(entry)})
+            except OSError:
+                continue
+    except PermissionError:
+        raise HTTPException(status_code=403, detail=f"无权限读取目录：{resolved}")
+    parent = str(resolved.parent) if resolved.parent != resolved else ""
+    return {"path": str(resolved), "parent": parent, "dirs": subdirs[:200]}
+
+
+@app.get("/api/admin/libraries")
+def api_admin_list_libraries(user: dict[str, Any] = Depends(require_admin)):
+    with db_session() as conn:
+        cnt_rows = conn.execute(
+            "SELECT library_key, COUNT(*) AS item_count, SUM(file_count) AS file_count FROM media_items GROUP BY library_key"
+        ).fetchall()
+    cnt_map = {r["library_key"]: (int(r["item_count"] or 0), int(r["file_count"] or 0)) for r in cnt_rows}
+
+    builtins = []
+    for ld in LIB_BY_KEY.values():
+        p = MEDIA_ROOT / ld.folder
+        ic, fc = cnt_map.get(ld.key, (0, 0))
+        builtins.append(
+            {
+                "key": ld.key,
+                "label": ld.label,
+                "root_path": str(p),
+                "kind": ld.kind,
+                "is_private": bool(ld.is_private),
+                "exists": p.is_dir(),
+                "item_count": ic,
+                "file_count": fc,
+            }
+        )
+
+    customs = []
+    for row in list_custom_libraries(only_enabled=False):
+        ic, fc = cnt_map.get(row["lib_key"], (0, 0))
+        customs.append(
+            {
+                "id": int(row["id"]),
+                "key": row["lib_key"],
+                "label": row["label"],
+                "root_path": row["root_path"],
+                "kind": row["kind"] or "movie",
+                "is_private": bool(row["is_private"]),
+                "enabled": bool(row["enabled"]),
+                "exists": Path(row["root_path"]).is_dir(),
+                "item_count": ic,
+                "file_count": fc,
+                "created_at": int(row["created_at"] or 0),
+                "updated_at": int(row["updated_at"] or 0),
+            }
+        )
+    return {"media_root": str(MEDIA_ROOT), "builtins": builtins, "customs": customs}
+
+
+@app.post("/api/admin/libraries")
+def api_admin_create_library(body: MediaLibraryCreateBody, user: dict[str, Any] = Depends(require_admin)):
+    label = (body.label or "").strip()
+    raw_path = (body.root_path or "").strip()
+    kind = (body.kind or "movie").strip().lower()
+    if not label or len(label) > 32:
+        raise HTTPException(status_code=400, detail="目录名称需为 1~32 个字符")
+    if kind not in ("movie", "series", "clip"):
+        raise HTTPException(status_code=400, detail="类型仅支持 movie / series / clip")
+    if not raw_path:
+        raise HTTPException(status_code=400, detail="请填写服务器绝对路径")
+    p = Path(raw_path)
+    if not p.is_absolute():
+        raise HTTPException(status_code=400, detail="必须填写服务器上的绝对路径（例如 /data/movies）")
+    try:
+        resolved = p.resolve()
+    except OSError as exc:
+        raise HTTPException(status_code=400, detail=f"无效路径: {exc}")
+    if not resolved.exists() or not resolved.is_dir():
+        raise HTTPException(status_code=400, detail=f"目录不存在或不是文件夹：{resolved}")
+    if resolved == MEDIA_ROOT.resolve():
+        raise HTTPException(status_code=400, detail="不能重复添加媒体根目录本身，请选择具体子目录或其他磁盘路径")
+
+    norm_path = str(resolved)
+    slug = re.sub(r"[^a-z0-9]+", "_", resolved.name.lower()).strip("_")[:18] or "dir"
+    short_hash = hashlib.md5(norm_path.encode("utf-8")).hexdigest()[:6]
+    lib_key = f"custom_{slug}_{short_hash}"
+    now = int(time.time())
+
+    with db_session() as conn:
+        dup = conn.execute("SELECT id, label FROM media_libraries WHERE root_path = ?", (norm_path,)).fetchone()
+        if dup:
+            raise HTTPException(status_code=409, detail=f"该目录已添加为「{dup['label']}」")
+        cur = conn.execute(
+            """
+            INSERT INTO media_libraries(lib_key, label, root_path, kind, is_private, enabled, sort_order, created_at, updated_at)
+            VALUES(?, ?, ?, ?, ?, ?, 100, ?, ?)
+            """,
+            (lib_key, label, norm_path, kind, int(body.is_private), int(body.enabled), now, now),
+        )
+        new_id = int(cur.lastrowid)
+
+    started = trigger_scan_async(generate_thumbs=True)
+    return {
+        "ok": True,
+        "id": new_id,
+        "key": lib_key,
+        "root_path": norm_path,
+        "scan_started": started,
+    }
+
+
+@app.put("/api/admin/libraries/{lib_id}")
+def api_admin_update_library(lib_id: int, body: MediaLibraryUpdateBody, user: dict[str, Any] = Depends(require_admin)):
+    with db_session() as conn:
+        row = conn.execute("SELECT * FROM media_libraries WHERE id = ?", (lib_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="目录配置不存在")
+        label = row["label"] if body.label is None else body.label.strip()
+        if not label or len(label) > 32:
+            raise HTTPException(status_code=400, detail="目录名称需为 1~32 个字符")
+        kind = row["kind"] if body.kind is None else body.kind.strip().lower()
+        if kind not in ("movie", "series", "clip"):
+            raise HTTPException(status_code=400, detail="类型仅支持 movie / series / clip")
+        root_path = row["root_path"]
+        need_rescan = False
+        if body.root_path is not None and body.root_path.strip() != row["root_path"]:
+            p = Path(body.root_path.strip())
+            if not p.is_absolute():
+                raise HTTPException(status_code=400, detail="必须填写服务器绝对路径")
+            resolved = p.resolve()
+            if not resolved.exists() or not resolved.is_dir():
+                raise HTTPException(status_code=400, detail=f"目录不存在或不是文件夹：{resolved}")
+            root_path = str(resolved)
+            dup = conn.execute(
+                "SELECT id, label FROM media_libraries WHERE root_path = ? AND id != ?",
+                (root_path, lib_id),
+            ).fetchone()
+            if dup:
+                raise HTTPException(status_code=409, detail=f"该目录已添加为「{dup['label']}」")
+            need_rescan = True
+
+        is_private = int(row["is_private"]) if body.is_private is None else int(body.is_private)
+        enabled = int(row["enabled"]) if body.enabled is None else int(body.enabled)
+        if enabled != int(row["enabled"]):
+            need_rescan = True
+
+        now = int(time.time())
+        conn.execute(
+            """
+            UPDATE media_libraries
+            SET label=?, root_path=?, kind=?, is_private=?, enabled=?, updated_at=?
+            WHERE id=?
+            """,
+            (label, root_path, kind, is_private, enabled, now, lib_id),
+        )
+        conn.execute(
+            "UPDATE media_items SET is_private=?, kind=? WHERE library_key=?",
+            (is_private, kind, row["lib_key"]),
+        )
+        if not enabled:
+            conn.execute("DELETE FROM media_items WHERE library_key = ?", (row["lib_key"],))
+
+    scan_started = trigger_scan_async(generate_thumbs=True) if need_rescan else False
+    return {"ok": True, "scan_started": scan_started}
+
+
+@app.delete("/api/admin/libraries/{lib_id}")
+def api_admin_delete_library(lib_id: int, user: dict[str, Any] = Depends(require_admin)):
+    with db_session() as conn:
+        row = conn.execute("SELECT * FROM media_libraries WHERE id = ?", (lib_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="目录配置不存在")
+        conn.execute("DELETE FROM media_items WHERE library_key = ?", (row["lib_key"],))
+        conn.execute("DELETE FROM media_libraries WHERE id = ?", (lib_id,))
+    return {"ok": True}
+
+
 @app.get("/api/continue")
 def api_continue_watching(
     limit: int = Query(default=12, ge=1, le=50),
     x_private_token: Optional[str] = Header(default=None),
     pt: Optional[str] = Query(default=None),
+    user: dict[str, Any] = Depends(get_current_user),
 ):
     token = x_private_token or pt
-    unlocked = _unlocked(x_private_token, pt)
+    unlocked = _unlocked(user, x_private_token, pt)
     with db_session() as conn:
         rows = conn.execute(
             """
@@ -404,15 +860,14 @@ def api_continue_watching(
             FROM play_progress p
             JOIN media_files f ON f.id = p.file_id
             JOIN media_items i ON i.id = p.item_id
-            WHERE p.completed = 0 AND p.position_sec >= 5
+            WHERE p.user_id = ? AND p.completed = 0 AND p.position_sec >= 5
               AND (? = 1 OR i.is_private = 0)
             ORDER BY p.updated_at DESC
             LIMIT ?
             """,
-            (int(unlocked), limit),
+            (user["id"], int(unlocked), limit),
         ).fetchall()
 
-    # Keep only the most recent entry per item_id
     seen_items: set[int] = set()
     items = []
     q = f"?pt={token}" if (unlocked and token) else ""
@@ -459,9 +914,10 @@ def api_list_items(
     sort: str = Query(default="recent"),
     x_private_token: Optional[str] = Header(default=None),
     pt: Optional[str] = Query(default=None),
+    user: dict[str, Any] = Depends(get_current_user),
 ):
     token = x_private_token or pt
-    unlocked = _unlocked(x_private_token, pt)
+    unlocked = _unlocked(user, x_private_token, pt)
 
     where = ["(? = 1 OR is_private = 0)"]
     params: list[Any] = [int(unlocked)]
@@ -492,8 +948,10 @@ def api_list_items(
                    f.episode_title
             FROM play_progress p
             JOIN media_files f ON f.id = p.file_id
+            WHERE p.user_id = ?
             ORDER BY p.updated_at DESC
-            """
+            """,
+            (user["id"],),
         ).fetchall()
 
     latest_prog: dict[int, dict[str, Any]] = {}
@@ -526,9 +984,10 @@ def api_video_feed(
     limit: int = Query(default=120, ge=1, le=300),
     x_private_token: Optional[str] = Header(default=None),
     pt: Optional[str] = Query(default=None),
+    user: dict[str, Any] = Depends(get_current_user),
 ):
     token = x_private_token or pt
-    unlocked = _unlocked(x_private_token, pt)
+    unlocked = _unlocked(user, x_private_token, pt)
 
     req_libs = [s.strip().lower() for s in libraries.split(",") if s.strip()]
     where = ["(? = 1 OR i.is_private = 0)"]
@@ -551,13 +1010,13 @@ def api_video_feed(
         rows = conn.execute(sql, params).fetchall()
 
     pt_out = token if unlocked else None
-    q = f"?pt={pt_out}" if pt_out else ""
     q_amp = f"&pt={pt_out}" if pt_out else ""
 
+    lib_meta = get_all_library_meta()
     entries = []
     for r in rows:
         sf = _serialize_file(r, progress_row=None, pt=pt_out)
-        lib = LIB_BY_KEY.get(r["library_key"])
+        lib = lib_meta.get(r["library_key"])
         thumb = (
             sf["thumb_url"]
             or (f"/api/image/item/{r['item_id']}?type=cover&v={r['item_updated_at']}{q_amp}" if r["cover_path"] else "")
@@ -570,7 +1029,7 @@ def api_video_feed(
                 "episode_title": r["episode_title"],
                 "file_count": r["file_count"],
                 "library_key": r["library_key"],
-                "library_label": lib.label if lib else r["library_key"],
+                "library_label": lib["label"] if lib else r["library_key"],
                 "is_private": bool(r["is_private"]),
                 "duration": sf["duration"],
                 "width": sf["width"],
@@ -593,9 +1052,10 @@ def api_item_detail(
     item_id: int,
     x_private_token: Optional[str] = Header(default=None),
     pt: Optional[str] = Query(default=None),
+    user: dict[str, Any] = Depends(get_current_user),
 ):
     token = x_private_token or pt
-    unlocked = _unlocked(x_private_token, pt)
+    unlocked = _unlocked(user, x_private_token, pt)
     with db_session() as conn:
         item = conn.execute("SELECT * FROM media_items WHERE id = ?", (item_id,)).fetchone()
         if not item:
@@ -607,13 +1067,15 @@ def api_item_detail(
             "SELECT * FROM media_files WHERE item_id = ? ORDER BY season_num ASC, episode_num ASC, file_name ASC",
             (item_id,),
         ).fetchall()
-        prog_rows = conn.execute("SELECT * FROM play_progress WHERE item_id = ?", (item_id,)).fetchall()
+        prog_rows = conn.execute(
+            "SELECT * FROM play_progress WHERE user_id = ? AND item_id = ?",
+            (user["id"], item_id),
+        ).fetchall()
 
     prog_by_file = {p["file_id"]: p for p in prog_rows}
     pt_out = token if unlocked else None
     serialized_files = [_serialize_file(f, prog_by_file.get(f["id"]), pt=pt_out) for f in files]
 
-    # Pick recommended resume file
     resume_file_id = serialized_files[0]["id"] if serialized_files else None
     latest_ts = 0
     for f in serialized_files:
@@ -628,7 +1090,7 @@ def api_item_detail(
     return data
 
 
-# ---------- Metadata Edit & TMDB Scrape ----------
+# ---------- Metadata Edit & TMDB Scrape (Admin) ----------
 
 class UpdateItemMetaBody(BaseModel):
     title: str
@@ -654,8 +1116,9 @@ def api_update_item_meta(
     body: UpdateItemMetaBody,
     x_private_token: Optional[str] = Header(default=None),
     pt: Optional[str] = Query(default=None),
+    user: dict[str, Any] = Depends(require_admin),
 ):
-    unlocked = _unlocked(x_private_token, pt)
+    unlocked = _unlocked(user, x_private_token, pt)
     with db_session() as conn:
         item = conn.execute("SELECT * FROM media_items WHERE id = ?", (item_id,)).fetchone()
         if not item:
@@ -679,8 +1142,9 @@ async def api_upload_cover(
     file: UploadFile = File(...),
     x_private_token: Optional[str] = Header(default=None),
     pt: Optional[str] = Query(default=None),
+    user: dict[str, Any] = Depends(require_admin),
 ):
-    unlocked = _unlocked(x_private_token, pt)
+    unlocked = _unlocked(user, x_private_token, pt)
     with db_session() as conn:
         item = conn.execute("SELECT * FROM media_items WHERE id = ?", (item_id,)).fetchone()
         if not item:
@@ -711,6 +1175,7 @@ async def api_tmdb_search(
     q: str = Query(..., min_length=1),
     kind: str = Query(default="movie"),
     year: Optional[int] = Query(default=None),
+    user: dict[str, Any] = Depends(require_admin),
 ):
     with db_session() as conn:
         api_key = get_setting(conn, "tmdb_api_key", "")
@@ -729,8 +1194,9 @@ async def api_apply_tmdb(
     body: ApplyTmdbBody,
     x_private_token: Optional[str] = Header(default=None),
     pt: Optional[str] = Query(default=None),
+    user: dict[str, Any] = Depends(require_admin),
 ):
-    unlocked = _unlocked(x_private_token, pt)
+    unlocked = _unlocked(user, x_private_token, pt)
     with db_session() as conn:
         item = conn.execute("SELECT * FROM media_items WHERE id = ?", (item_id,)).fetchone()
         if not item:
@@ -780,8 +1246,9 @@ def api_item_image(
     type: str = Query(default="cover"),
     x_private_token: Optional[str] = Header(default=None),
     pt: Optional[str] = Query(default=None),
+    user: dict[str, Any] = Depends(get_current_user),
 ):
-    unlocked = _unlocked(x_private_token, pt)
+    unlocked = _unlocked(user, x_private_token, pt)
     with db_session() as conn:
         item = conn.execute("SELECT is_private, cover_path, backdrop_path FROM media_items WHERE id = ?", (item_id,)).fetchone()
     if not item:
@@ -799,8 +1266,9 @@ def api_file_thumb(
     file_id: int,
     x_private_token: Optional[str] = Header(default=None),
     pt: Optional[str] = Query(default=None),
+    user: dict[str, Any] = Depends(get_current_user),
 ):
-    unlocked = _unlocked(x_private_token, pt)
+    unlocked = _unlocked(user, x_private_token, pt)
     with db_session() as conn:
         row = conn.execute(
             """
@@ -835,8 +1303,8 @@ def _load_file_for_access(file_id: int, unlocked: bool) -> tuple[Any, Path]:
         raise HTTPException(status_code=404, detail="视频文件不存在")
     if row["is_private"] and not unlocked:
         raise HTTPException(status_code=403, detail="私密片库未解锁")
-    video_path = (MEDIA_ROOT / row["rel_path"]).resolve()
-    if not video_path.exists() or not str(video_path).startswith(str(MEDIA_ROOT.resolve())):
+    video_path = resolve_media_path(row["rel_path"])
+    if not video_path:
         raise HTTPException(status_code=404, detail="磁盘上找不到该视频文件")
     return row, video_path
 
@@ -847,8 +1315,9 @@ async def api_direct_stream(
     request: Request,
     x_private_token: Optional[str] = Header(default=None),
     pt: Optional[str] = Query(default=None),
+    user: dict[str, Any] = Depends(get_current_user),
 ):
-    unlocked = _unlocked(x_private_token, pt)
+    unlocked = _unlocked(user, x_private_token, pt)
     _, video_path = _load_file_for_access(file_id, unlocked)
     file_size = (await asyncio.to_thread(video_path.stat)).st_size
     mime = guess_video_mime(video_path)
@@ -882,8 +1351,6 @@ async def api_direct_stream(
     if request.method == "HEAD":
         return Response(status_code=status_code, media_type=mime, headers=headers)
 
-    # StreamingResponse runs listen_for_disconnect(receive) concurrently and immediately
-    # cancels iter_file_range on client seek/abort, closing the fd synchronously in finally.
     return StreamingResponse(
         iter_file_range(video_path, start, end, request=request),
         status_code=status_code,
@@ -902,14 +1369,14 @@ async def api_web_stream(
     quality: str = Query(default="original"),
     x_private_token: Optional[str] = Header(default=None),
     pt: Optional[str] = Query(default=None),
+    user: dict[str, Any] = Depends(get_current_user),
 ):
-    unlocked = _unlocked(x_private_token, pt)
+    unlocked = _unlocked(user, x_private_token, pt)
     row, video_path = _load_file_for_access(file_id, unlocked)
     q = (quality or "original").lower()
 
-    # If file is natively browser-direct and user wants original quality with default track, stream directly with Range
     if q == "original" and row["web_direct"] and start == 0 and audio is None and burn_sub is None:
-        return await api_direct_stream(file_id, request, x_private_token, pt)
+        return await api_direct_stream(file_id, request, x_private_token, pt, user)
 
     cmd = build_web_stream_cmd(
         video_path=video_path,
@@ -960,8 +1427,9 @@ def api_subtitle_vtt(
     offset: float = Query(default=0.0, ge=0.0),
     x_private_token: Optional[str] = Header(default=None),
     pt: Optional[str] = Query(default=None),
+    user: dict[str, Any] = Depends(get_current_user),
 ):
-    unlocked = _unlocked(x_private_token, pt)
+    unlocked = _unlocked(user, x_private_token, pt)
     row, video_path = _load_file_for_access(file_id, unlocked)
 
     if sub_key.startswith("ext_"):
@@ -969,8 +1437,8 @@ def api_subtitle_vtt(
         match = next((s for s in ext_subs if s["key"] == sub_key), None)
         if not match:
             raise HTTPException(status_code=404, detail="外挂字幕不存在")
-        sub_path = (MEDIA_ROOT / match["rel_path"]).resolve()
-        if not sub_path.exists():
+        sub_path = resolve_media_path(match["rel_path"])
+        if not sub_path:
             raise HTTPException(status_code=404, detail="字幕文件不存在")
         vtt = shift_vtt_timestamps(convert_external_subtitle_to_vtt(sub_path), offset)
         return PlainTextResponse(vtt, media_type="text/vtt; charset=utf-8")
@@ -992,21 +1460,22 @@ def api_subtitle_raw(
     sub_key: str,
     x_private_token: Optional[str] = Header(default=None),
     pt: Optional[str] = Query(default=None),
+    user: dict[str, Any] = Depends(get_current_user),
 ):
-    unlocked = _unlocked(x_private_token, pt)
+    unlocked = _unlocked(user, x_private_token, pt)
     row, _ = _load_file_for_access(file_id, unlocked)
     ext_subs = json.loads(row["ext_subs_json"] or "[]")
     match = next((s for s in ext_subs if s["key"] == sub_key), None)
     if not match:
         raise HTTPException(status_code=404, detail="外挂字幕不存在")
-    sub_path = (MEDIA_ROOT / match["rel_path"]).resolve()
-    if not sub_path.exists():
+    sub_path = resolve_media_path(match["rel_path"])
+    if not sub_path:
         raise HTTPException(status_code=404, detail="字幕文件不存在")
     mime = mimetypes.guess_type(str(sub_path))[0] or "application/x-subrip"
     return FileResponse(sub_path, media_type=mime)
 
 
-# ---------- Playback Progress ----------
+# ---------- Playback Progress (Per-User) ----------
 
 class ProgressBody(BaseModel):
     file_id: int
@@ -1021,8 +1490,9 @@ def api_save_progress(
     body: ProgressBody,
     x_private_token: Optional[str] = Header(default=None),
     pt: Optional[str] = Query(default=None),
+    user: dict[str, Any] = Depends(get_current_user),
 ):
-    unlocked = _unlocked(x_private_token, pt)
+    unlocked = _unlocked(user, x_private_token, pt)
     row, _ = _load_file_for_access(body.file_id, unlocked)
     dur = body.duration_sec if body.duration_sec > 0 else float(row["duration"] or 0)
     pos = max(0.0, body.position_sec)
@@ -1035,9 +1505,9 @@ def api_save_progress(
     with db_session() as conn:
         conn.execute(
             """
-            INSERT INTO play_progress(file_id, item_id, position_sec, duration_sec, completed, audio_index, subtitle_key, updated_at)
-            VALUES(?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(file_id) DO UPDATE SET
+            INSERT INTO play_progress(user_id, file_id, item_id, position_sec, duration_sec, completed, audio_index, subtitle_key, updated_at)
+            VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(user_id, file_id) DO UPDATE SET
                 position_sec=excluded.position_sec,
                 duration_sec=excluded.duration_sec,
                 completed=excluded.completed,
@@ -1045,7 +1515,7 @@ def api_save_progress(
                 subtitle_key=CASE WHEN excluded.subtitle_key != '' THEN excluded.subtitle_key ELSE play_progress.subtitle_key END,
                 updated_at=excluded.updated_at
             """,
-            (body.file_id, row["item_id"], pos, dur, completed, body.audio_index, body.subtitle_key, int(time.time())),
+            (user["id"], body.file_id, row["item_id"], pos, dur, completed, body.audio_index, body.subtitle_key, int(time.time())),
         )
     return {"ok": True, "completed": bool(completed)}
 
@@ -1055,15 +1525,16 @@ def api_delete_progress(
     file_id: int,
     x_private_token: Optional[str] = Header(default=None),
     pt: Optional[str] = Query(default=None),
+    user: dict[str, Any] = Depends(get_current_user),
 ):
-    unlocked = _unlocked(x_private_token, pt)
+    unlocked = _unlocked(user, x_private_token, pt)
     _load_file_for_access(file_id, unlocked)
     with db_session() as conn:
-        conn.execute("DELETE FROM play_progress WHERE file_id = ?", (file_id,))
+        conn.execute("DELETE FROM play_progress WHERE user_id = ? AND file_id = ?", (user["id"], file_id))
     return {"ok": True}
 
 
-# ---------- Local Comics Module ----------
+# ---------- Local Comics Module (Per-User Progress) ----------
 
 class ComicProgressBody(BaseModel):
     page_index: int
@@ -1103,8 +1574,9 @@ def _resolve_order_target_dir(bucket_type: str = "", bucket_key: str = "") -> Pa
 def api_comic_buckets(
     x_private_token: Optional[str] = Header(default=None),
     pt: Optional[str] = Query(default=None),
+    user: dict[str, Any] = Depends(get_current_user),
 ):
-    unlocked = _unlocked(x_private_token, pt)
+    unlocked = _unlocked(user, x_private_token, pt)
     with db_session() as conn:
         rows = conn.execute(
             """
@@ -1155,9 +1627,11 @@ def api_list_comics(
     page_size: int = Query(default=20, ge=0, le=200),
     x_private_token: Optional[str] = Header(default=None),
     pt: Optional[str] = Query(default=None),
+    user: dict[str, Any] = Depends(get_current_user),
 ):
     token = x_private_token or pt
-    unlocked = _unlocked(x_private_token, pt)
+    unlocked = _unlocked(user, x_private_token, pt)
+    uid = user["id"]
     bt = (bucket_type or "").strip().lower()
     bk = (bucket_key or "").strip()
 
@@ -1204,12 +1678,12 @@ def api_list_comics(
                 total_pages = max(1, (total + page_size - 1) // page_size)
                 cur_page = min(page, total_pages)
                 limit_sql = " LIMIT ? OFFSET ?"
-                q_params = [*params, page_size, (cur_page - 1) * page_size]
+                q_params = [uid, *params, page_size, (cur_page - 1) * page_size]
             else:
                 total_pages = 1
                 cur_page = 1
                 limit_sql = ""
-                q_params = params
+                q_params = [uid, *params]
 
             rows = conn.execute(
                 f"""
@@ -1220,7 +1694,7 @@ def api_list_comics(
                        COALESCE(p.updated_at, 0) AS last_read_at
                 FROM comic_rankings r
                 JOIN comics c ON c.id = r.comic_id
-                LEFT JOIN comic_progress p ON p.comic_id = c.id
+                LEFT JOIN comic_progress p ON p.comic_id = c.id AND p.user_id = ?
                 WHERE {where_sql}
                 ORDER BY {order_sql}{limit_sql}
                 """,
@@ -1252,12 +1726,12 @@ def api_list_comics(
                 total_pages = max(1, (total + page_size - 1) // page_size)
                 cur_page = min(page, total_pages)
                 limit_sql = " LIMIT ? OFFSET ?"
-                q_params = [*params, page_size, (cur_page - 1) * page_size]
+                q_params = [uid, *params, page_size, (cur_page - 1) * page_size]
             else:
                 total_pages = 1
                 cur_page = 1
                 limit_sql = ""
-                q_params = params
+                q_params = [uid, *params]
 
             rows = conn.execute(
                 f"""
@@ -1267,14 +1741,13 @@ def api_list_comics(
                        COALESCE(p.page_index, 0) AS page_index,
                        COALESCE(p.updated_at, 0) AS last_read_at
                 FROM comics c
-                LEFT JOIN comic_progress p ON p.comic_id = c.id
+                LEFT JOIN comic_progress p ON p.comic_id = c.id AND p.user_id = ?
                 WHERE {where_sql}
                 ORDER BY {order_sql}{limit_sql}
                 """,
                 q_params,
             ).fetchall()
 
-        # Fetch latest chapter progress for any collection rows on this page
         coll_ids = [int(r["id"]) for r in rows if r["source_type"] == "collection" or int(r["chapter_count"] or 1) > 1]
         coll_last_map: dict[int, dict[str, Any]] = {}
         if coll_ids:
@@ -1285,10 +1758,10 @@ def api_list_comics(
                        ch.chapter_index, ch.title AS chapter_title, ch.page_count AS chapter_pages
                 FROM comic_chapter_progress cp
                 JOIN comic_chapters ch ON ch.id = cp.chapter_id
-                WHERE cp.comic_id IN ({placeholders})
+                WHERE cp.user_id = ? AND cp.comic_id IN ({placeholders})
                 ORDER BY cp.updated_at DESC
                 """,
-                coll_ids,
+                [uid, *coll_ids],
             ).fetchall()
             for cr in cprows:
                 cid = int(cr["comic_id"])
@@ -1356,8 +1829,9 @@ def api_get_comic_order(
     bucket_key: str = Query(default=""),
     x_private_token: Optional[str] = Header(default=None),
     pt: Optional[str] = Query(default=None),
+    user: dict[str, Any] = Depends(require_admin),
 ):
-    if not _unlocked(x_private_token, pt):
+    if not _unlocked(user, x_private_token, pt):
         raise HTTPException(status_code=403, detail="请先解锁私密片库")
     target_dir = _resolve_order_target_dir(bucket_type, bucket_key)
     order_file = target_dir / "order.txt"
@@ -1370,8 +1844,9 @@ def api_put_comic_order(
     body: ComicOrderBody,
     x_private_token: Optional[str] = Header(default=None),
     pt: Optional[str] = Query(default=None),
+    user: dict[str, Any] = Depends(require_admin),
 ):
-    if not _unlocked(x_private_token, pt):
+    if not _unlocked(user, x_private_token, pt):
         raise HTTPException(status_code=403, detail="请先解锁私密片库")
     target_dir = _resolve_order_target_dir(body.bucket_type, body.bucket_key)
     target_dir.mkdir(parents=True, exist_ok=True)
@@ -1385,12 +1860,16 @@ def api_comic_detail(
     comic_id: int,
     x_private_token: Optional[str] = Header(default=None),
     pt: Optional[str] = Query(default=None),
+    user: dict[str, Any] = Depends(get_current_user),
 ):
     token = x_private_token or pt
-    unlocked = _unlocked(x_private_token, pt)
+    unlocked = _unlocked(user, x_private_token, pt)
     row = _load_comic_for_access(comic_id, unlocked)
     with db_session() as conn:
-        prog = conn.execute("SELECT page_index, updated_at FROM comic_progress WHERE comic_id = ?", (comic_id,)).fetchone()
+        prog = conn.execute(
+            "SELECT page_index, updated_at FROM comic_progress WHERE user_id = ? AND comic_id = ?",
+            (user["id"], comic_id),
+        ).fetchone()
     q_pt = f"&pt={token}" if (unlocked and token) else ""
     return {
         "id": row["id"],
@@ -1422,9 +1901,10 @@ def api_comic_chapters(
     comic_id: int,
     x_private_token: Optional[str] = Header(default=None),
     pt: Optional[str] = Query(default=None),
+    user: dict[str, Any] = Depends(get_current_user),
 ):
     token = x_private_token or pt
-    unlocked = _unlocked(x_private_token, pt)
+    unlocked = _unlocked(user, x_private_token, pt)
     comic = _load_comic_for_access(comic_id, unlocked)
     with db_session() as conn:
         rows = conn.execute(
@@ -1434,11 +1914,11 @@ def api_comic_chapters(
                    COALESCE(p.page_index, 0) AS page_index,
                    COALESCE(p.updated_at, 0) AS last_read_at
             FROM comic_chapters ch
-            LEFT JOIN comic_chapter_progress p ON p.chapter_id = ch.id
+            LEFT JOIN comic_chapter_progress p ON p.chapter_id = ch.id AND p.user_id = ?
             WHERE ch.comic_id = ?
             ORDER BY ch.chapter_index ASC, ch.id ASC
             """,
-            (comic_id,),
+            (user["id"], comic_id),
         ).fetchall()
 
     q_pt = f"&pt={token}" if (unlocked and token) else ""
@@ -1487,8 +1967,9 @@ def api_comic_chapter_cover(
     chapter_id: int,
     x_private_token: Optional[str] = Header(default=None),
     pt: Optional[str] = Query(default=None),
+    user: dict[str, Any] = Depends(get_current_user),
 ):
-    unlocked = _unlocked(x_private_token, pt)
+    unlocked = _unlocked(user, x_private_token, pt)
     ch = _load_comic_chapter_for_access(comic_id, chapter_id, unlocked)
     if not ch["cover_path"] or not Path(ch["cover_path"]).exists():
         raise HTTPException(status_code=404)
@@ -1503,8 +1984,9 @@ async def api_comic_chapter_page(
     w: int = Query(default=0, ge=0, le=2400),
     x_private_token: Optional[str] = Header(default=None),
     pt: Optional[str] = Query(default=None),
+    user: dict[str, Any] = Depends(get_current_user),
 ):
-    unlocked = _unlocked(x_private_token, pt)
+    unlocked = _unlocked(user, x_private_token, pt)
     ch = _load_comic_chapter_for_access(comic_id, chapter_id, unlocked)
     pages = json.loads(ch["pages_json"] or "[]")
     if page_idx < 0 or page_idx >= len(pages):
@@ -1530,8 +2012,9 @@ def api_save_comic_chapter_progress(
     body: ComicProgressBody,
     x_private_token: Optional[str] = Header(default=None),
     pt: Optional[str] = Query(default=None),
+    user: dict[str, Any] = Depends(get_current_user),
 ):
-    unlocked = _unlocked(x_private_token, pt)
+    unlocked = _unlocked(user, x_private_token, pt)
     ch = _load_comic_chapter_for_access(comic_id, chapter_id, unlocked)
     pc = int(ch["page_count"] or 0)
     idx = max(0, min(body.page_index, max(0, pc - 1)))
@@ -1539,24 +2022,23 @@ def api_save_comic_chapter_progress(
     with db_session() as conn:
         conn.execute(
             """
-            INSERT INTO comic_chapter_progress(chapter_id, comic_id, page_index, updated_at)
-            VALUES(?, ?, ?, ?)
-            ON CONFLICT(chapter_id) DO UPDATE SET
+            INSERT INTO comic_chapter_progress(user_id, chapter_id, comic_id, page_index, updated_at)
+            VALUES(?, ?, ?, ?, ?)
+            ON CONFLICT(user_id, chapter_id) DO UPDATE SET
                 page_index = excluded.page_index,
                 updated_at = excluded.updated_at
             """,
-            (chapter_id, comic_id, idx, now),
+            (user["id"], chapter_id, comic_id, idx, now),
         )
-        # Also bump parent comic_progress.updated_at so 'recent' sort stays accurate
         conn.execute(
             """
-            INSERT INTO comic_progress(comic_id, page_index, updated_at)
-            VALUES(?, ?, ?)
-            ON CONFLICT(comic_id) DO UPDATE SET
+            INSERT INTO comic_progress(user_id, comic_id, page_index, updated_at)
+            VALUES(?, ?, ?, ?)
+            ON CONFLICT(user_id, comic_id) DO UPDATE SET
                 page_index = excluded.page_index,
                 updated_at = excluded.updated_at
             """,
-            (comic_id, idx, now),
+            (user["id"], comic_id, idx, now),
         )
     return {"ok": True, "chapter_id": chapter_id, "page_index": idx}
 
@@ -1566,8 +2048,9 @@ def api_comic_cover(
     comic_id: int,
     x_private_token: Optional[str] = Header(default=None),
     pt: Optional[str] = Query(default=None),
+    user: dict[str, Any] = Depends(get_current_user),
 ):
-    unlocked = _unlocked(x_private_token, pt)
+    unlocked = _unlocked(user, x_private_token, pt)
     row = _load_comic_for_access(comic_id, unlocked)
     if not row["cover_path"] or not Path(row["cover_path"]).exists():
         raise HTTPException(status_code=404)
@@ -1581,8 +2064,9 @@ async def api_comic_page(
     w: int = Query(default=0, ge=0, le=2400),
     x_private_token: Optional[str] = Header(default=None),
     pt: Optional[str] = Query(default=None),
+    user: dict[str, Any] = Depends(get_current_user),
 ):
-    unlocked = _unlocked(x_private_token, pt)
+    unlocked = _unlocked(user, x_private_token, pt)
     row = _load_comic_for_access(comic_id, unlocked)
     pages = json.loads(row["pages_json"] or "[]")
     if page_idx < 0 or page_idx >= len(pages):
@@ -1606,129 +2090,26 @@ def api_save_comic_progress(
     body: ComicProgressBody,
     x_private_token: Optional[str] = Header(default=None),
     pt: Optional[str] = Query(default=None),
+    user: dict[str, Any] = Depends(get_current_user),
 ):
-    unlocked = _unlocked(x_private_token, pt)
+    unlocked = _unlocked(user, x_private_token, pt)
     row = _load_comic_for_access(comic_id, unlocked)
     idx = max(0, min(max(0, int(row["page_count"]) - 1), int(body.page_index)))
     with db_session() as conn:
         conn.execute(
             """
-            INSERT INTO comic_progress(comic_id, page_index, updated_at)
-            VALUES(?, ?, ?)
-            ON CONFLICT(comic_id) DO UPDATE SET page_index=excluded.page_index, updated_at=excluded.updated_at
+            INSERT INTO comic_progress(user_id, comic_id, page_index, updated_at)
+            VALUES(?, ?, ?, ?)
+            ON CONFLICT(user_id, comic_id) DO UPDATE SET page_index=excluded.page_index, updated_at=excluded.updated_at
             """,
-            (comic_id, idx, int(time.time())),
+            (user["id"], comic_id, idx, int(time.time())),
         )
     return {"ok": True, "page_index": idx}
 
 
 @app.post("/api/comics/scan")
-def api_scan_comics():
+def api_scan_comics(user: dict[str, Any] = Depends(require_admin)):
     return scan_comics_library()
-
-
-# ---------- Live TV (IPTV M3U & Safe HLS Proxy) ----------
-
-class LiveM3uBody(BaseModel):
-    content: str
-
-
-class LiveImportUrlBody(BaseModel):
-    url: str
-
-
-@app.get("/api/live/status")
-@app.get("/api/live/channels")
-def api_live_channels():
-    data = load_live_channels()
-    return {
-        "ready": data["ready"],
-        "epg_url": data["epg_url"],
-        "groups": data["groups"],
-        "channel_count": data["channel_count"],
-        "source_count": data["source_count"],
-        "channels": data["channels"],
-    }
-
-
-@app.get("/api/live/m3u")
-def api_live_get_m3u():
-    if not LIVE_M3U_PATH.exists():
-        return {"content": ""}
-    return {"content": LIVE_M3U_PATH.read_text(encoding="utf-8", errors="replace")}
-
-
-@app.put("/api/live/m3u")
-def api_live_put_m3u(body: LiveM3uBody):
-    parsed = save_live_m3u(body.content)
-    return {
-        "ok": True,
-        "channel_count": parsed["channel_count"],
-        "source_count": parsed["source_count"],
-    }
-
-
-@app.post("/api/live/import-url")
-async def api_live_import_url(body: LiveImportUrlBody):
-    url = body.url.strip()
-    if not (url.startswith("http://") or url.startswith("https://")):
-        raise HTTPException(status_code=400, detail="请输入有效的 http/https 订阅地址")
-    try:
-        text = await fetch_remote_m3u(url)
-    except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"拉取订阅失败：{exc}")
-    if "#EXTM3U" not in text and "#EXTINF" not in text:
-        raise HTTPException(status_code=400, detail="返回内容不是有效的 M3U 播放列表")
-    parsed = save_live_m3u(text)
-    return {
-        "ok": True,
-        "channel_count": parsed["channel_count"],
-        "source_count": parsed["source_count"],
-    }
-
-
-@app.get("/api/live/proxy")
-async def api_live_proxy(url: str = Query(..., min_length=8)):
-    import httpx
-
-    if not is_url_allowed_for_proxy(url):
-        raise HTTPException(status_code=403, detail="直播源地址不在当前频道列表中")
-
-    headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-        "Accept": "*/*",
-    }
-    try:
-        async with httpx.AsyncClient(timeout=15.0, follow_redirects=True, headers=headers) as client:
-            resp = await client.get(url)
-    except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"直播源连接失败：{exc}")
-
-    if resp.status_code >= 400:
-        raise HTTPException(status_code=502, detail=f"直播源返回 HTTP {resp.status_code}")
-
-    final_url = str(resp.url)
-    register_dynamic_host(final_url)
-    ctype = (resp.headers.get("content-type") or "").lower()
-    is_m3u8 = (
-        ".m3u8" in final_url.lower()
-        or "mpegurl" in ctype
-        or resp.content[:7] == b"#EXTM3U"
-    )
-    if is_m3u8:
-        rewritten = rewrite_m3u8_for_proxy(resp.text, final_url)
-        return PlainTextResponse(
-            rewritten,
-            media_type="application/vnd.apple.mpegurl",
-            headers={"Cache-Control": "no-store"},
-        )
-
-    media_type = resp.headers.get("content-type") or "video/mp2t"
-    return Response(
-        content=resp.content,
-        media_type=media_type,
-        headers={"Cache-Control": "no-store"},
-    )
 
 
 # ---------- Static Web Frontend ----------

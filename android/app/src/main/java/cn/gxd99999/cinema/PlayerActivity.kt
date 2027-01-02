@@ -153,6 +153,10 @@ class PlayerActivity : AppCompatActivity() {
 
     private fun initExoPlayer() {
         val headers = mutableMapOf<String, String>()
+        val authToken = Prefs.getAuthToken(this)
+        if (authToken.isNotBlank()) {
+            headers["Authorization"] = "Bearer $authToken"
+        }
         if (Prefs.privateToken.isNotBlank()) {
             headers["X-Private-Token"] = Prefs.privateToken
         }
@@ -354,6 +358,10 @@ class PlayerActivity : AppCompatActivity() {
             if (startSec > 0.5) params.add(String.format(Locale.US, "start=%.2f", startSec))
             selectedServerAudioIndex?.let { params.add("audio=$it") }
             burnSubIdx?.let { params.add("burn_sub=$it") }
+            val authTk = Prefs.getAuthToken(this)
+            if (authTk.isNotBlank()) {
+                params.add("at=${URLEncoder.encode(authTk, "UTF-8")}")
+            }
             if (Prefs.privateToken.isNotBlank()) {
                 params.add("pt=${URLEncoder.encode(Prefs.privateToken, "UTF-8")}")
             }
@@ -364,6 +372,9 @@ class PlayerActivity : AppCompatActivity() {
                 val baseVtt = "${Prefs.getServerUrl(this)}/api/subtitle/${file.id}/${chosenSub.key}.vtt"
                 val subParams = mutableListOf<String>()
                 if (startSec > 0.5) subParams.add(String.format(Locale.US, "offset=%.2f", startSec))
+                if (authTk.isNotBlank()) {
+                    subParams.add("at=${URLEncoder.encode(authTk, "UTF-8")}")
+                }
                 if (Prefs.privateToken.isNotBlank()) {
                     subParams.add("pt=${URLEncoder.encode(Prefs.privateToken, "UTF-8")}")
                 }

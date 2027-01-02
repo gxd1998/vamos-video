@@ -16,3 +16,8 @@ backend/app/__pycache__/
 *.db
 *.db-shm
 *.db-wal
+
+__pycache__/
+*.pyc
+
+android/.kotlin/

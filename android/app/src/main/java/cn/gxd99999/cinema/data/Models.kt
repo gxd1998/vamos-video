@@ -1,5 +1,14 @@
 package cn.gxd99999.cinema.data
 
+data class AuthUser(
+    val id: Int,
+    val username: String,
+    val displayName: String,
+    val role: String,
+    val isAdmin: Boolean,
+    val canAccessPrivate: Boolean
+)
+
 data class LibraryInfo(
     val key: String,
     val label: String,
@@ -171,11 +180,112 @@ data class ComicItem(
     val coverUrl: String
 )
 
-data class LiveChannel(
-    val id: Int,
-    val tvgId: String,
+// ---------- Online Anime (AnimeFlow Hub) Models ----------
+
+data class AnimeSubjectCard(
+    val subjectId: Int,
+    val title: String,
+    val titleCn: String,
+    val originalTitle: String,
+    val coverUrl: String,
+    val score: Double?,
+    val rank: Int?,
+    val airDate: String,
+    val totalEpisodes: Int,
+    val followed: Boolean = false,
+    val subtitle: String = "",
+    val badge: String = "",
+    val kind: String = "online",
+    val localItemId: Int = 0,
+    val progressPercent: Double = 0.0,
+    val isPrivate: Boolean = false
+)
+
+data class AnimeCalendarDay(
+    val weekday: Int,
+    val cn: String,
+    val items: List<AnimeSubjectCard>
+)
+
+data class AnimeEpisodeInfo(
+    val epId: Int,
+    val sort: Double,
+    val epLabel: String,
     val name: String,
-    val group: String,
-    val logo: String,
-    val sources: List<String>
+    val nameCn: String,
+    val airdate: String,
+    val positionSec: Double,
+    val durationSec: Double,
+    val percent: Double,
+    val completed: Boolean,
+    val cacheReady: Boolean,
+    val cacheStatus: String,
+    val cacheProgressPct: Double
+)
+
+data class AnimeSubjectDetail(
+    val subjectId: Int,
+    val title: String,
+    val titleCn: String,
+    val originalTitle: String,
+    val coverUrl: String,
+    val score: Double?,
+    val rank: Int?,
+    val airDate: String,
+    val totalEpisodes: Int,
+    val summary: String,
+    val tags: List<String>,
+    val episodes: List<AnimeEpisodeInfo>,
+    val resumeEpSort: Double,
+    val followed: Boolean,
+    val autoCache: Boolean,
+    val preferredSourceKey: String
+)
+
+data class AnimeSourceEp(
+    val name: String,
+    val url: String
+)
+
+data class AnimeSourceRoad(
+    val name: String,
+    val episodes: List<AnimeSourceEp>
+)
+
+data class AnimeProbedSource(
+    val sourceKey: String,
+    val sourceName: String,
+    val matched: Boolean,
+    val matchedTitle: String,
+    val matchedSource: String,
+    val roads: List<AnimeSourceRoad>,
+    val error: String,
+    val priority: Int = 100
+)
+
+data class AnimeDirectSearchGroup(
+    val sourceKey: String,
+    val sourceName: String,
+    val isPrivate: Boolean,
+    val items: List<Pair<String, String>>,
+    val error: String
+)
+
+data class AnimeResolvedStream(
+    val mode: String, // local_cache | direct | proxy
+    val isHls: Boolean,
+    val directUrl: String,
+    val proxyUrl: String,
+    val preferProxy: Boolean,
+    val sourceKey: String
+)
+
+data class AnimeEpisodeCacheStatus(
+    val cached: Boolean,
+    val status: String,
+    val progressPct: Double,
+    val fileSize: Long,
+    val taskId: Int,
+    val streamUrl: String = "",
+    val autoCacheOnWatch: Boolean
 )

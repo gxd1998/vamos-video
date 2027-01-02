@@ -238,12 +238,12 @@
             android:textStyle="bold" />
 
         <TextView
-            android:id="@+id/tab_phone_livetv"
+            android:id="@+id/tab_phone_anime"
             android:layout_width="0dp"
             android:layout_height="match_parent"
             android:layout_weight="1"
             android:gravity="center"
-            android:text="📺 直播"
+            android:text="✨ 追番"
             android:textColor="@color/text_primary"
             android:textSize="13sp"
             android:textStyle="bold" />
