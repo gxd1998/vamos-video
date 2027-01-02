@@ -512,11 +512,83 @@ object CinemaApi {
                     totalEpisodes = o.optInt("total_episodes", 0),
                     followed = true,
                     subtitle = sub,
-                    badge = badge
+                    badge = badge,
+                    progressPercent = prog?.optDouble("percent", 0.0) ?: 0.0
                 )
             )
         }
         return out
+    }
+
+    fun getAnimeHistory(ctx: Context, limit: Int = 120): List<AnimeSubjectCard> {
+        val obj = request(ctx, "/api/anime/history?limit=$limit")
+        val arr = obj.optJSONArray("items") ?: JSONArray()
+        val out = mutableListOf<AnimeSubjectCard>()
+        for (i in 0 until arr.length()) {
+            val o = arr.getJSONObject(i)
+            val kind = o.optString("kind", "online")
+            val isPriv = o.optBoolean("is_private", false)
+            val completed = o.optBoolean("completed", false)
+            val pct = o.optDouble("percent", 0.0)
+            val epS = o.optDouble("ep_sort", 1.0)
+            val epTxt = if (epS % 1.0 == 0.0) epS.toInt().toString() else epS.toString()
+            val epTitle = o.optString("ep_title")
+            val watchedCount = o.optInt("watched_episodes", 1)
+            val cachedCount = o.optInt("cached_count", 0)
+
+            val badge = when {
+                isPriv -> "🔒 私密"
+                completed -> "✓ 已看完"
+                kind == "local" -> "💾 本地"
+                cachedCount > 0 -> "本地 ${cachedCount}集"
+                else -> "第 ${epTxt} 集"
+            }
+            val sub = buildString {
+                if (kind == "local" && epTitle.isNotBlank()) {
+                    append(epTitle)
+                } else {
+                    append("第 ${epTxt} 集")
+                }
+                if (completed) {
+                    append(" · 已看完")
+                } else if (pct > 0) {
+                    append(" · ${pct.toInt()}%")
+                }
+                if (watchedCount > 1) {
+                    append(" · 共${watchedCount}集")
+                }
+            }
+            out.add(
+                AnimeSubjectCard(
+                    subjectId = o.optInt("subject_id", 0),
+                    title = o.optString("title"),
+                    titleCn = o.optString("title"),
+                    originalTitle = "",
+                    coverUrl = o.optString("cover_url"),
+                    score = null,
+                    rank = null,
+                    airDate = "",
+                    totalEpisodes = 0,
+                    followed = o.optBoolean("followed", false),
+                    subtitle = sub,
+                    badge = badge,
+                    kind = kind,
+                    localItemId = o.optInt("item_id", 0),
+                    progressPercent = pct,
+                    isPrivate = isPriv
+                )
+            )
+        }
+        return out
+    }
+
+    fun deleteAnimeHistoryItem(ctx: Context, kind: String, id: Int) {
+        val path = if (kind == "local") "/api/anime/history/local/$id" else "/api/anime/history/online/$id"
+        request(ctx, path, method = "DELETE")
+    }
+
+    fun clearAnimeHistory(ctx: Context) {
+        request(ctx, "/api/anime/history", method = "DELETE")
     }
 
     fun getAnimeTrending(ctx: Context, sort: String = "heat", page: Int = 1): List<AnimeSubjectCard> {

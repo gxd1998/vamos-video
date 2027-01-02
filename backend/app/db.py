@@ -336,6 +336,19 @@ def init_db() -> None:
                 payload_json TEXT NOT NULL,
                 expires_at INTEGER NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS media_libraries (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                lib_key TEXT UNIQUE NOT NULL,
+                label TEXT NOT NULL,
+                root_path TEXT NOT NULL,
+                kind TEXT NOT NULL DEFAULT 'movie',
+                is_private INTEGER NOT NULL DEFAULT 0,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                sort_order INTEGER NOT NULL DEFAULT 100,
+                created_at INTEGER NOT NULL DEFAULT 0,
+                updated_at INTEGER NOT NULL DEFAULT 0
+            );
             """
         )
 

@@ -364,7 +364,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun renderGridAndError(errMsg: String?) {
-        val isWide = activeLib == "fc2" || activeLib == "jaav"
+        val isWide = libraries.find { it.key == activeLib }?.kind == "clip" || activeLib == "fc2" || activeLib == "jaav"
         if (!tvMode) {
             val tvErr = findViewById<TextView>(R.id.tv_phone_error)
             val tvEmpty = findViewById<TextView>(R.id.tv_phone_empty)
@@ -421,7 +421,19 @@ class MainActivity : AppCompatActivity() {
             text = "当前服务器（${Prefs.getNetModeLabel(this@MainActivity)}）：${Prefs.getServerUrl(this@MainActivity)}"
             textSize = 12f
             setTextColor(Color.parseColor("#9AA4B8"))
-            setPadding(0, 0, 0, (10 * d).toInt())
+            setPadding(0, 0, 0, (4 * d).toInt())
+        }
+        val tvEditAddr = TextView(this).apply {
+            text = "✏️ 修改内网 / 外网服务器地址"
+            textSize = 12f
+            setTextColor(Color.parseColor("#E5A93C"))
+            setPadding(0, (4 * d).toInt(), 0, (10 * d).toInt())
+            isFocusable = true
+            setOnClickListener {
+                showLanWanUrlDialog(reloadAfterSave = false) {
+                    tvAddr.text = "当前服务器（${Prefs.getNetModeLabel(this@MainActivity)}）：${Prefs.getServerUrl(this@MainActivity)}"
+                }
+            }
         }
         val etUser = EditText(this).apply {
             hint = "用户名（如 vamos）"
@@ -444,6 +456,7 @@ class MainActivity : AppCompatActivity() {
             setPadding(0, (8 * d).toInt(), 0, 0)
         }
         box.addView(tvAddr)
+        box.addView(tvEditAddr)
         box.addView(etUser)
         box.addView(etPass)
         box.addView(tvErr)
@@ -574,7 +587,10 @@ class MainActivity : AppCompatActivity() {
         )
         actions.add("外网默认画质：$wanQLabel（内网始终原画）" to { showWanQualityDialog() })
         actions.add(
-            ("自定义服务器地址（当前：$currentUrl）") to { showCustomUrlDialog() }
+            "✏️ 修改内网 / 外网服务器地址" to { showLanWanUrlDialog(reloadAfterSave = true) }
+        )
+        actions.add(
+            ("自定义临时地址（当前：$currentUrl）") to { showCustomUrlDialog() }
         )
         actions.add("界面模式：$uiModeLabel" to { showUiModeDialog() })
         if (Prefs.canAccessPrivate(this)) {
@@ -628,6 +644,81 @@ class MainActivity : AppCompatActivity() {
                 Toast.makeText(this, "外网默认画质已设为 ${Prefs.qualityLabel(keys[idx])}", Toast.LENGTH_SHORT).show()
             }
             .show()
+    }
+
+    private fun showLanWanUrlDialog(reloadAfterSave: Boolean = true, onSaved: (() -> Unit)? = null) {
+        val d = resources.displayMetrics.density
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding((20 * d).toInt(), (14 * d).toInt(), (20 * d).toInt(), (6 * d).toInt())
+        }
+        val tvLanLabel = TextView(this).apply {
+            text = "🏠 内网直连地址（默认原画）"
+            textSize = 12f
+            setTextColor(Color.parseColor("#E5A93C"))
+        }
+        val etLan = EditText(this).apply {
+            setText(Prefs.getLanUrl(this@MainActivity))
+            hint = Prefs.DEFAULT_LAN_URL
+            setTextColor(Color.WHITE)
+            setHintTextColor(Color.GRAY)
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+        }
+        val tvWanLabel = TextView(this).apply {
+            text = "🌐 外网反代地址（默认省流）"
+            textSize = 12f
+            setTextColor(Color.parseColor("#7DD3FC"))
+            setPadding(0, (12 * d).toInt(), 0, 0)
+        }
+        val etWan = EditText(this).apply {
+            setText(Prefs.getWanUrl(this@MainActivity))
+            hint = Prefs.DEFAULT_WAN_URL
+            setTextColor(Color.WHITE)
+            setHintTextColor(Color.GRAY)
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+        }
+        val tvHint = TextView(this).apply {
+            text = "支持直接填 IP:端口（如 192.168.100.4:8095）或完整 http(s):// 地址，顶部内/外网按钮将按此地址切换。"
+            textSize = 11f
+            setTextColor(Color.parseColor("#9AA4B8"))
+            setPadding(0, (8 * d).toInt(), 0, 0)
+        }
+        box.addView(tvLanLabel)
+        box.addView(etLan)
+        box.addView(tvWanLabel)
+        box.addView(etWan)
+        box.addView(tvHint)
+
+        val dlg = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle("修改内网 / 外网服务器地址")
+            .setView(box)
+            .setNegativeButton("取消", null)
+            .setNeutralButton("恢复默认", null)
+            .setPositiveButton("保存") { _, _ ->
+                val lan = etLan.text.toString().trim()
+                val wan = etWan.text.toString().trim()
+                if (lan.isNotEmpty()) Prefs.setLanUrl(this, lan)
+                if (wan.isNotEmpty()) Prefs.setWanUrl(this, wan)
+                if (Prefs.getNetMode(this) == "custom") {
+                    Prefs.setNetMode(this, "lan")
+                }
+                Toast.makeText(
+                    this,
+                    "已保存 · 当前（${Prefs.getNetModeLabel(this)}）：${Prefs.getServerUrl(this)}",
+                    Toast.LENGTH_SHORT
+                ).show()
+                onSaved?.invoke()
+                if (reloadAfterSave) loadAllData()
+            }
+            .create()
+
+        dlg.show()
+        dlg.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener {
+            Prefs.resetLanWanDefaults(this)
+            etLan.setText(Prefs.DEFAULT_LAN_URL)
+            etWan.setText(Prefs.DEFAULT_WAN_URL)
+            Toast.makeText(this, "已填入默认地址，点「保存」生效", Toast.LENGTH_SHORT).show()
+        }
     }
 
     private fun showCustomUrlDialog() {

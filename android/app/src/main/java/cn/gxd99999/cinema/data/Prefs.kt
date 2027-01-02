@@ -105,6 +105,13 @@ object Prefs {
         sp(ctx).edit().putString(KEY_WAN_URL, normalize(url)).apply()
     }
 
+    fun resetLanWanDefaults(ctx: Context) {
+        sp(ctx).edit()
+            .putString(KEY_LAN_URL, DEFAULT_LAN_URL)
+            .putString(KEY_WAN_URL, DEFAULT_WAN_URL)
+            .apply()
+    }
+
     fun setCustomUrl(ctx: Context, url: String) {
         sp(ctx).edit()
             .putString(KEY_CUSTOM_URL, normalize(url))

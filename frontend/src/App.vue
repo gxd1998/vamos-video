@@ -408,6 +408,7 @@
       @close="modalMode = ''"
       @unlocked="onPrivateUnlocked"
       @scan="triggerScan"
+      @libraries-changed="onLibrariesChanged"
       @toast="showToast"
     />
 
@@ -851,6 +852,13 @@ function onPrivateBtnClick() {
     showToast('已重新锁定私密片库')
   } else {
     modalMode.value = 'pin'
+  }
+}
+
+async function onLibrariesChanged() {
+  await loadLibraries()
+  if (activeLib.value !== 'anime' && activeLib.value !== 'comics') {
+    await loadItems()
   }
 }
 

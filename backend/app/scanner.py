@@ -12,6 +12,7 @@ from typing import Any, Optional
 from .config import (
     IMAGE_EXTS,
     LIB_BY_FOLDER,
+    LIB_BY_KEY,
     MEDIA_ROOT,
     SUBTITLE_EXTS,
     THUMBS_DIR,
@@ -192,7 +193,89 @@ def _probe_video(path: Path) -> dict[str, Any]:
     }
 
 
-def _find_external_subs(video_path: Path, all_subs_in_dir: list[Path], single_video_in_dir: bool) -> list[dict[str, str]]:
+def list_custom_libraries(only_enabled: bool = False) -> list[dict[str, Any]]:
+    sql = "SELECT * FROM media_libraries"
+    if only_enabled:
+        sql += " WHERE enabled = 1"
+    sql += " ORDER BY sort_order ASC, id ASC"
+    with db_session() as conn:
+        rows = conn.execute(sql).fetchall()
+    return [dict(r) for r in rows]
+
+
+def get_all_library_meta() -> dict[str, dict[str, Any]]:
+    """Merge built-in MEDIA_ROOT libraries with admin-configured custom media_libraries."""
+    meta: dict[str, dict[str, Any]] = {}
+    for idx, ld in enumerate(LIB_BY_KEY.values()):
+        meta[ld.key] = {
+            "key": ld.key,
+            "label": ld.label,
+            "kind": ld.kind,
+            "is_private": bool(ld.is_private),
+            "root_path": str(MEDIA_ROOT / ld.folder),
+            "enabled": True,
+            "is_builtin": True,
+            "sort_order": idx,
+        }
+    for row in list_custom_libraries(only_enabled=False):
+        meta[row["lib_key"]] = {
+            "id": int(row["id"]),
+            "key": row["lib_key"],
+            "label": row["label"],
+            "kind": row["kind"] or "movie",
+            "is_private": bool(row["is_private"]),
+            "root_path": row["root_path"],
+            "enabled": bool(row["enabled"]),
+            "is_builtin": False,
+            "sort_order": int(row["sort_order"] or 100),
+        }
+    return meta
+
+
+def resolve_media_path(rel_path: str) -> Optional[Path]:
+    """Safely resolve a stored rel_path (either under MEDIA_ROOT or a custom lib:<key>/... directory)."""
+    if not rel_path:
+        return None
+    if rel_path.startswith("lib:"):
+        rest = rel_path[4:]
+        if "/" not in rest:
+            return None
+        lib_key, inner_rel = rest.split("/", 1)
+        with db_session() as conn:
+            row = conn.execute(
+                "SELECT root_path FROM media_libraries WHERE lib_key = ?",
+                (lib_key,),
+            ).fetchone()
+        if not row or not row["root_path"]:
+            return None
+        root = Path(row["root_path"]).resolve()
+        candidate = (root / inner_rel).resolve()
+        try:
+            if not candidate.is_relative_to(root):
+                return None
+        except AttributeError:
+            if not str(candidate).startswith(str(root)):
+                return None
+        return candidate if candidate.exists() else None
+
+    root = MEDIA_ROOT.resolve()
+    candidate = (root / rel_path).resolve()
+    try:
+        if not candidate.is_relative_to(root):
+            return None
+    except AttributeError:
+        if not str(candidate).startswith(str(root)):
+            return None
+    return candidate if candidate.exists() else None
+
+
+def _find_external_subs(
+    video_path: Path,
+    all_subs_in_dir: list[Path],
+    single_video_in_dir: bool,
+    base_root: Path = MEDIA_ROOT,
+    rel_prefix: str = "",
+) -> list[dict[str, str]]:
     stem = video_path.stem.lower()
     matched: list[Path] = []
     for sp in all_subs_in_dir:
@@ -211,7 +294,7 @@ def _find_external_subs(video_path: Path, all_subs_in_dir: list[Path], single_vi
 
     results: list[dict[str, str]] = []
     for i, sp in enumerate(sorted(set(matched), key=lambda p: p.name)):
-        rel = sp.relative_to(MEDIA_ROOT).as_posix()
+        rel = f"{rel_prefix}{sp.relative_to(base_root).as_posix()}"
         low = sp.name.lower()
         lang = "zh" if any(k in low for k in (".zh", "chs", "cht", "cn", "中")) else "und"
         label = "中文字幕" if lang == "zh" else sp.stem
@@ -286,6 +369,210 @@ def _resolve_library(top_dir: Path) -> LibraryDef:
     )
 
 
+def _scan_single_library_dir(
+    conn: Any,
+    lib: LibraryDef,
+    top_dir: Path,
+    base_root: Path,
+    rel_prefix: str,
+    existing_files: dict[str, dict[str, Any]],
+    discovered_item_keys: set[str],
+    discovered_file_rels: set[str],
+    thumb_jobs: list[tuple[int, int, Path, float, bool]],
+    generate_thumbs: bool,
+    now: int,
+) -> None:
+    # Collect groups: each immediate subdirectory containing videos is one item;
+    # any loose video directly under top_dir becomes its own item.
+    item_groups: list[tuple[str, Path, list[Path]]] = []
+    try:
+        entries = sorted(top_dir.iterdir(), key=lambda p: p.name.lower())
+    except OSError as exc:
+        logger.warning("Cannot read directory %s: %s", top_dir, exc)
+        return
+
+    for entry in entries:
+        if entry.name.startswith("."):
+            continue
+        if entry.is_dir():
+            vids = [
+                p for p in entry.rglob("*")
+                if p.is_file() and p.suffix.lower() in VIDEO_EXTS
+            ]
+            if vids:
+                item_groups.append((entry.name, entry, sorted(vids, key=lambda p: p.name.lower())))
+        elif entry.is_file() and entry.suffix.lower() in VIDEO_EXTS:
+            item_groups.append((entry.stem, top_dir, [entry]))
+
+    for group_name, group_dir, video_paths in item_groups:
+        folder_rel = f"{rel_prefix}{group_dir.relative_to(base_root).as_posix()}"
+        item_key = f"{lib.key}:{group_name}"
+        discovered_item_keys.add(item_key)
+
+        title, year = _clean_item_title(group_name, lib.kind)
+        local_cover = _find_local_cover(group_dir) if group_dir != top_dir else ""
+        cover_aspect = "poster" if (lib.kind in ("movie", "series") and local_cover) else "wide"
+        latest_mtime = max(int(p.stat().st_mtime) for p in video_paths)
+
+        existing_item = conn.execute(
+            "SELECT id, is_manual_meta, cover_path, cover_aspect FROM media_items WHERE item_key = ?",
+            (item_key,),
+        ).fetchone()
+
+        if existing_item:
+            item_id = existing_item["id"]
+            if not existing_item["is_manual_meta"]:
+                cover_to_use = existing_item["cover_path"] or local_cover
+                aspect_to_use = existing_item["cover_aspect"] if existing_item["cover_path"] else cover_aspect
+                conn.execute(
+                    """
+                    UPDATE media_items
+                    SET library_key=?, kind=?, is_private=?, title=?, year=?,
+                        folder_rel=?, cover_path=?, cover_aspect=?, updated_at=?
+                    WHERE id=?
+                    """,
+                    (
+                        lib.key, lib.kind, int(lib.is_private), title, year,
+                        folder_rel, cover_to_use, aspect_to_use, now, item_id,
+                    ),
+                )
+            else:
+                conn.execute(
+                    "UPDATE media_items SET library_key=?, is_private=?, folder_rel=?, updated_at=? WHERE id=?",
+                    (lib.key, int(lib.is_private), folder_rel, now, item_id),
+                )
+        else:
+            cur = conn.execute(
+                """
+                INSERT INTO media_items(
+                    item_key, library_key, kind, is_private, title, original_title,
+                    year, folder_rel, cover_path, cover_aspect, added_at, updated_at
+                ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    item_key, lib.key, lib.kind, int(lib.is_private), title, group_name,
+                    year, folder_rel, local_cover, cover_aspect, latest_mtime, now,
+                ),
+            )
+            item_id = int(cur.lastrowid)
+
+        # Discover subtitles in the group directory
+        subs_by_dir: dict[Path, list[Path]] = {}
+        for vp in video_paths:
+            parent = vp.parent
+            if parent not in subs_by_dir:
+                subs_by_dir[parent] = [
+                    sp for sp in parent.iterdir()
+                    if sp.is_file() and sp.suffix.lower() in SUBTITLE_EXTS
+                ]
+
+        parsed_entries = []
+        for idx, vp in enumerate(video_paths, start=1):
+            s_num, e_num, ep_title = _parse_episode(vp.name, lib.kind, idx)
+            parsed_entries.append((s_num, e_num, vp.name.lower(), ep_title, vp))
+        parsed_entries.sort(key=lambda x: (x[0], x[1], x[2]))
+
+        total_dur = 0.0
+        item_has_cover = bool(
+            (existing_item and existing_item["cover_path"] and Path(existing_item["cover_path"]).exists())
+            or (local_cover and Path(local_cover).exists())
+        )
+
+        for order_i, (s_num, e_num, _, ep_title, vp) in enumerate(parsed_entries, start=1):
+            rel_path = f"{rel_prefix}{vp.relative_to(base_root).as_posix()}"
+            discovered_file_rels.add(rel_path)
+            st = vp.stat()
+            f_size = st.st_size
+            f_mtime = int(st.st_mtime)
+
+            sibling_vids = sum(1 for other in video_paths if other.parent == vp.parent)
+            ext_subs = _find_external_subs(
+                vp,
+                subs_by_dir[vp.parent],
+                sibling_vids == 1,
+                base_root=base_root,
+                rel_prefix=rel_prefix,
+            )
+
+            prev = existing_files.get(rel_path)
+            if prev and prev["file_size"] == f_size and prev["mtime"] == f_mtime:
+                file_id = prev["id"]
+                row = conn.execute(
+                    "SELECT duration, thumb_path FROM media_files WHERE id = ?",
+                    (file_id,),
+                ).fetchone()
+                dur = float(row["duration"] or 0)
+                thumb_p = row["thumb_path"] or ""
+                conn.execute(
+                    """
+                    UPDATE media_files
+                    SET item_id=?, episode_title=?, season_num=?, episode_num=?, ext_subs_json=?
+                    WHERE id=?
+                    """,
+                    (item_id, ep_title, s_num, e_num, json.dumps(ext_subs, ensure_ascii=False), file_id),
+                )
+            else:
+                probe = _probe_video(vp)
+                dur = float(probe.get("duration") or 0)
+                thumb_p = ""
+                if prev:
+                    file_id = prev["id"]
+                    conn.execute(
+                        """
+                        UPDATE media_files
+                        SET item_id=?, file_name=?, episode_title=?, season_num=?, episode_num=?,
+                            file_size=?, mtime=?, duration=?, width=?, height=?,
+                            video_codec=?, video_profile=?, audio_codec=?, container=?,
+                            web_direct=?, web_remux=?, streams_json=?, ext_subs_json=?
+                        WHERE id=?
+                        """,
+                        (
+                            item_id, vp.name, ep_title, s_num, e_num,
+                            f_size, f_mtime, dur, probe.get("width", 0), probe.get("height", 0),
+                            probe.get("video_codec", ""), probe.get("video_profile", ""),
+                            probe.get("audio_codec", ""), probe.get("container", ""),
+                            probe.get("web_direct", 0), probe.get("web_remux", 0),
+                            json.dumps(probe.get("streams", {}), ensure_ascii=False),
+                            json.dumps(ext_subs, ensure_ascii=False),
+                            file_id,
+                        ),
+                    )
+                else:
+                    cur_f = conn.execute(
+                        """
+                        INSERT INTO media_files(
+                            item_id, rel_path, file_name, episode_title, season_num, episode_num,
+                            file_size, mtime, duration, width, height,
+                            video_codec, video_profile, audio_codec, container,
+                            web_direct, web_remux, streams_json, ext_subs_json
+                        ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            item_id, rel_path, vp.name, ep_title, s_num, e_num,
+                            f_size, f_mtime, dur, probe.get("width", 0), probe.get("height", 0),
+                            probe.get("video_codec", ""), probe.get("video_profile", ""),
+                            probe.get("audio_codec", ""), probe.get("container", ""),
+                            probe.get("web_direct", 0), probe.get("web_remux", 0),
+                            json.dumps(probe.get("streams", {}), ensure_ascii=False),
+                            json.dumps(ext_subs, ensure_ascii=False),
+                        ),
+                    )
+                    file_id = int(cur_f.lastrowid)
+
+            total_dur += dur
+            _scan_status["scanned_files"] += 1
+
+            need_thumb = (not thumb_p) or (not Path(thumb_p).exists())
+            if generate_thumbs and need_thumb:
+                thumb_jobs.append((item_id, file_id, vp, dur, (order_i == 1 and not item_has_cover)))
+
+        conn.execute(
+            "UPDATE media_items SET file_count=?, total_duration=? WHERE id=?",
+            (len(parsed_entries), total_dur, item_id),
+        )
+        _scan_status["scanned_items"] += 1
+
+
 def scan_media_library(generate_thumbs: bool = True) -> dict[str, Any]:
     if not _scan_lock.acquire(blocking=False):
         return {"skipped": True, "status": get_scan_status()}
@@ -297,12 +584,21 @@ def scan_media_library(generate_thumbs: bool = True) -> dict[str, Any]:
     _scan_status["thumbs_generated"] = 0
 
     try:
-        if not MEDIA_ROOT.exists():
+        custom_libs = list_custom_libraries(only_enabled=True)
+        custom_resolved_roots: set[Path] = set()
+        for cl in custom_libs:
+            try:
+                custom_resolved_roots.add(Path(cl["root_path"]).resolve())
+            except OSError:
+                pass
+
+        if not MEDIA_ROOT.exists() and not custom_libs:
             raise FileNotFoundError(f"MEDIA_ROOT not found: {MEDIA_ROOT}")
 
         now = int(time.time())
         discovered_item_keys: set[str] = set()
         discovered_file_rels: set[str] = set()
+        unmounted_custom_keys: set[str] = set()
         thumb_jobs: list[tuple[int, int, Path, float, bool]] = []
 
         with db_session() as conn:
@@ -311,196 +607,75 @@ def scan_media_library(generate_thumbs: bool = True) -> dict[str, Any]:
                 for row in conn.execute("SELECT id, rel_path, file_size, mtime, thumb_path FROM media_files").fetchall()
             }
 
-            for top_dir in sorted(MEDIA_ROOT.iterdir(), key=lambda p: p.name.lower()):
-                if not top_dir.is_dir() or top_dir.name.startswith("."):
-                    continue
-                lib = _resolve_library(top_dir)
-
-                # Collect groups: each immediate subdirectory containing videos is one item;
-                # any loose video directly under top_dir becomes its own item.
-                item_groups: list[tuple[str, Path, list[Path]]] = []
-                for entry in sorted(top_dir.iterdir(), key=lambda p: p.name.lower()):
-                    if entry.name.startswith("."):
+            # 1. Scan built-in MEDIA_ROOT subfolders (skipping any folder claimed by a custom library)
+            if MEDIA_ROOT.exists():
+                for top_dir in sorted(MEDIA_ROOT.iterdir(), key=lambda p: p.name.lower()):
+                    if not top_dir.is_dir() or top_dir.name.startswith("."):
                         continue
-                    if entry.is_dir():
-                        vids = [
-                            p for p in entry.rglob("*")
-                            if p.is_file() and p.suffix.lower() in VIDEO_EXTS
-                        ]
-                        if vids:
-                            item_groups.append((entry.name, entry, sorted(vids, key=lambda p: p.name.lower())))
-                    elif entry.is_file() and entry.suffix.lower() in VIDEO_EXTS:
-                        item_groups.append((entry.stem, top_dir, [entry]))
-
-                for group_name, group_dir, video_paths in item_groups:
-                    folder_rel = group_dir.relative_to(MEDIA_ROOT).as_posix()
-                    item_key = f"{lib.key}:{group_name}"
-                    discovered_item_keys.add(item_key)
-
-                    title, year = _clean_item_title(group_name, lib.kind)
-                    local_cover = _find_local_cover(group_dir) if group_dir != top_dir else ""
-                    cover_aspect = "poster" if (lib.kind in ("movie", "series") and local_cover) else "wide"
-                    latest_mtime = max(int(p.stat().st_mtime) for p in video_paths)
-
-                    existing_item = conn.execute(
-                        "SELECT id, is_manual_meta, cover_path, cover_aspect FROM media_items WHERE item_key = ?",
-                        (item_key,),
-                    ).fetchone()
-
-                    if existing_item:
-                        item_id = existing_item["id"]
-                        if not existing_item["is_manual_meta"]:
-                            cover_to_use = existing_item["cover_path"] or local_cover
-                            aspect_to_use = existing_item["cover_aspect"] if existing_item["cover_path"] else cover_aspect
-                            conn.execute(
-                                """
-                                UPDATE media_items
-                                SET library_key=?, kind=?, is_private=?, title=?, year=?,
-                                    folder_rel=?, cover_path=?, cover_aspect=?, updated_at=?
-                                WHERE id=?
-                                """,
-                                (
-                                    lib.key, lib.kind, int(lib.is_private), title, year,
-                                    folder_rel, cover_to_use, aspect_to_use, now, item_id,
-                                ),
-                            )
-                        else:
-                            conn.execute(
-                                "UPDATE media_items SET library_key=?, is_private=?, folder_rel=?, updated_at=? WHERE id=?",
-                                (lib.key, int(lib.is_private), folder_rel, now, item_id),
-                            )
-                    else:
-                        cur = conn.execute(
-                            """
-                            INSERT INTO media_items(
-                                item_key, library_key, kind, is_private, title, original_title,
-                                year, folder_rel, cover_path, cover_aspect, added_at, updated_at
-                            ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                            """,
-                            (
-                                item_key, lib.key, lib.kind, int(lib.is_private), title, group_name,
-                                year, folder_rel, local_cover, cover_aspect, latest_mtime, now,
-                            ),
-                        )
-                        item_id = int(cur.lastrowid)
-
-                    # Discover subtitles in the group directory
-                    subs_by_dir: dict[Path, list[Path]] = {}
-                    for vp in video_paths:
-                        parent = vp.parent
-                        if parent not in subs_by_dir:
-                            subs_by_dir[parent] = [
-                                sp for sp in parent.iterdir()
-                                if sp.is_file() and sp.suffix.lower() in SUBTITLE_EXTS
-                            ]
-
-                    parsed_entries = []
-                    for idx, vp in enumerate(video_paths, start=1):
-                        s_num, e_num, ep_title = _parse_episode(vp.name, lib.kind, idx)
-                        parsed_entries.append((s_num, e_num, vp.name.lower(), ep_title, vp))
-                    parsed_entries.sort(key=lambda x: (x[0], x[1], x[2]))
-
-                    total_dur = 0.0
-                    item_has_cover = bool(
-                        (existing_item and existing_item["cover_path"] and Path(existing_item["cover_path"]).exists())
-                        or (local_cover and Path(local_cover).exists())
+                    try:
+                        if top_dir.resolve() in custom_resolved_roots:
+                            continue
+                    except OSError:
+                        pass
+                    lib = _resolve_library(top_dir)
+                    _scan_single_library_dir(
+                        conn=conn,
+                        lib=lib,
+                        top_dir=top_dir,
+                        base_root=MEDIA_ROOT,
+                        rel_prefix="",
+                        existing_files=existing_files,
+                        discovered_item_keys=discovered_item_keys,
+                        discovered_file_rels=discovered_file_rels,
+                        thumb_jobs=thumb_jobs,
+                        generate_thumbs=generate_thumbs,
+                        now=now,
                     )
 
-                    for order_i, (s_num, e_num, _, ep_title, vp) in enumerate(parsed_entries, start=1):
-                        rel_path = vp.relative_to(MEDIA_ROOT).as_posix()
-                        discovered_file_rels.add(rel_path)
-                        st = vp.stat()
-                        f_size = st.st_size
-                        f_mtime = int(st.st_mtime)
+            # 2. Scan enabled custom media_libraries directories
+            for cl in custom_libs:
+                croot = Path(cl["root_path"])
+                if not croot.is_dir():
+                    logger.warning("Custom media library directory unavailable, skipping cleanup: %s (%s)", cl["label"], croot)
+                    unmounted_custom_keys.add(cl["lib_key"])
+                    continue
+                clib = LibraryDef(
+                    key=cl["lib_key"],
+                    folder=croot.name,
+                    label=cl["label"],
+                    kind=cl["kind"] or "movie",
+                    is_private=bool(cl["is_private"]),
+                )
+                _scan_single_library_dir(
+                    conn=conn,
+                    lib=clib,
+                    top_dir=croot,
+                    base_root=croot,
+                    rel_prefix=f"lib:{cl['lib_key']}/",
+                    existing_files=existing_files,
+                    discovered_item_keys=discovered_item_keys,
+                    discovered_file_rels=discovered_file_rels,
+                    thumb_jobs=thumb_jobs,
+                    generate_thumbs=generate_thumbs,
+                    now=now,
+                )
 
-                        sibling_vids = sum(1 for other in video_paths if other.parent == vp.parent)
-                        ext_subs = _find_external_subs(vp, subs_by_dir[vp.parent], sibling_vids == 1)
-
-                        prev = existing_files.get(rel_path)
-                        if prev and prev["file_size"] == f_size and prev["mtime"] == f_mtime:
-                            file_id = prev["id"]
-                            row = conn.execute(
-                                "SELECT duration, thumb_path FROM media_files WHERE id = ?",
-                                (file_id,),
-                            ).fetchone()
-                            dur = float(row["duration"] or 0)
-                            thumb_p = row["thumb_path"] or ""
-                            conn.execute(
-                                """
-                                UPDATE media_files
-                                SET item_id=?, episode_title=?, season_num=?, episode_num=?, ext_subs_json=?
-                                WHERE id=?
-                                """,
-                                (item_id, ep_title, s_num, e_num, json.dumps(ext_subs, ensure_ascii=False), file_id),
-                            )
-                        else:
-                            probe = _probe_video(vp)
-                            dur = float(probe.get("duration") or 0)
-                            thumb_p = ""
-                            if prev:
-                                file_id = prev["id"]
-                                conn.execute(
-                                    """
-                                    UPDATE media_files
-                                    SET item_id=?, file_name=?, episode_title=?, season_num=?, episode_num=?,
-                                        file_size=?, mtime=?, duration=?, width=?, height=?,
-                                        video_codec=?, video_profile=?, audio_codec=?, container=?,
-                                        web_direct=?, web_remux=?, streams_json=?, ext_subs_json=?
-                                    WHERE id=?
-                                    """,
-                                    (
-                                        item_id, vp.name, ep_title, s_num, e_num,
-                                        f_size, f_mtime, dur, probe.get("width", 0), probe.get("height", 0),
-                                        probe.get("video_codec", ""), probe.get("video_profile", ""),
-                                        probe.get("audio_codec", ""), probe.get("container", ""),
-                                        probe.get("web_direct", 0), probe.get("web_remux", 0),
-                                        json.dumps(probe.get("streams", {}), ensure_ascii=False),
-                                        json.dumps(ext_subs, ensure_ascii=False),
-                                        file_id,
-                                    ),
-                                )
-                            else:
-                                cur_f = conn.execute(
-                                    """
-                                    INSERT INTO media_files(
-                                        item_id, rel_path, file_name, episode_title, season_num, episode_num,
-                                        file_size, mtime, duration, width, height,
-                                        video_codec, video_profile, audio_codec, container,
-                                        web_direct, web_remux, streams_json, ext_subs_json
-                                    ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                                    """,
-                                    (
-                                        item_id, rel_path, vp.name, ep_title, s_num, e_num,
-                                        f_size, f_mtime, dur, probe.get("width", 0), probe.get("height", 0),
-                                        probe.get("video_codec", ""), probe.get("video_profile", ""),
-                                        probe.get("audio_codec", ""), probe.get("container", ""),
-                                        probe.get("web_direct", 0), probe.get("web_remux", 0),
-                                        json.dumps(probe.get("streams", {}), ensure_ascii=False),
-                                        json.dumps(ext_subs, ensure_ascii=False),
-                                    ),
-                                )
-                                file_id = int(cur_f.lastrowid)
-
-                        total_dur += dur
-                        _scan_status["scanned_files"] += 1
-
-                        need_thumb = (not thumb_p) or (not Path(thumb_p).exists())
-                        if generate_thumbs and need_thumb:
-                            thumb_jobs.append((item_id, file_id, vp, dur, (order_i == 1 and not item_has_cover)))
-
-                    conn.execute(
-                        "UPDATE media_items SET file_count=?, total_duration=? WHERE id=?",
-                        (len(parsed_entries), total_dur, item_id),
-                    )
-                    _scan_status["scanned_items"] += 1
-
-            # Remove stale files and items that no longer exist on disk
+            # Remove stale files and items that no longer exist on disk (preserving temporarily unmounted custom drives)
             for row in conn.execute("SELECT id, rel_path FROM media_files").fetchall():
-                if row["rel_path"] not in discovered_file_rels:
-                    conn.execute("DELETE FROM media_files WHERE id = ?", (row["id"],))
-            for row in conn.execute("SELECT id, item_key FROM media_items").fetchall():
-                if row["item_key"] not in discovered_item_keys:
-                    conn.execute("DELETE FROM media_items WHERE id = ?", (row["id"],))
+                rp = row["rel_path"]
+                if rp in discovered_file_rels:
+                    continue
+                if rp.startswith("lib:"):
+                    lk = rp[4:].split("/", 1)[0]
+                    if lk in unmounted_custom_keys:
+                        continue
+                conn.execute("DELETE FROM media_files WHERE id = ?", (row["id"],))
+            for row in conn.execute("SELECT id, item_key, library_key FROM media_items").fetchall():
+                if row["item_key"] in discovered_item_keys:
+                    continue
+                if row["library_key"] in unmounted_custom_keys:
+                    continue
+                conn.execute("DELETE FROM media_items WHERE id = ?", (row["id"],))
 
         # Generate missing thumbnails outside the main DB transaction
         if generate_thumbs and thumb_jobs:

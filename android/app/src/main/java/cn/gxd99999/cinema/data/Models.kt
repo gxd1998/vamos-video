@@ -194,7 +194,11 @@ data class AnimeSubjectCard(
     val totalEpisodes: Int,
     val followed: Boolean = false,
     val subtitle: String = "",
-    val badge: String = ""
+    val badge: String = "",
+    val kind: String = "online",
+    val localItemId: Int = 0,
+    val progressPercent: Double = 0.0,
+    val isPrivate: Boolean = false
 )
 
 data class AnimeCalendarDay(

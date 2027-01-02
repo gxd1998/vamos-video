@@ -41,6 +41,9 @@
       <!-- Tabs -->
       <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:16px">
         <button class="nav-tab" :class="{ active: tab === 'general' }" @click="tab = 'general'">常规与账号</button>
+        <button v-if="currentUser?.is_admin" class="nav-tab" :class="{ active: tab === 'libraries' }" @click="openLibrariesTab">
+          媒体目录 ({{ customLibs.length }})
+        </button>
         <button v-if="currentUser?.is_admin" class="nav-tab" :class="{ active: tab === 'sources' }" @click="openSourcesTab">
           番剧源管理 ({{ animeSources.length }})
         </button>
@@ -134,6 +137,145 @@
             <button type="submit" class="btn btn-primary">更新 PIN 码</button>
           </form>
         </template>
+      </div>
+
+      <!-- Tab 1.5: Custom Media Directories (Admin) -->
+      <div v-else-if="tab === 'libraries'">
+        <form class="setting-block" autocomplete="off" style="border-top:none;padding-top:0" @submit.prevent="addCustomLibrary">
+          <h4>添加自定义视频目录</h4>
+          <p class="section-sub" style="margin-bottom:10px">
+            可添加服务器任意绝对路径（如 <code>/data/movies2</code>、<code>/mnt/hdd/tv</code>），添加后自动扫描并在顶部导航栏和 App 端生效。
+          </p>
+          <div class="lib-create-grid">
+            <input
+              class="input"
+              style="min-width:130px;flex:0.8"
+              name="custom_lib_label"
+              autocomplete="off"
+              v-model="newLib.label"
+              placeholder="分类名称（如 纪录片）"
+            />
+            <input
+              class="input"
+              style="min-width:220px;flex:1.6"
+              name="custom_lib_path"
+              autocomplete="off"
+              v-model="newLib.root_path"
+              placeholder="服务器绝对路径（如 /data/jellyfin/media/hanime）"
+            />
+            <button type="button" class="btn" @click="toggleDirBrowser">
+              {{ dirBrowserOpen ? '收起浏览' : '📂 浏览目录' }}
+            </button>
+          </div>
+
+          <div v-if="dirBrowserOpen" class="dir-browser-box">
+            <div class="dir-browser-head">
+              <span style="font-size:12px;color:#d1d5db">当前：<code>{{ browsePath }}</code></span>
+              <div style="display:flex;gap:6px">
+                <button v-if="browseParent" type="button" class="btn" style="padding:3px 8px;font-size:11px" @click="browseDir(browseParent)">
+                  ↑ 上一级
+                </button>
+                <button type="button" class="btn btn-primary" style="padding:3px 8px;font-size:11px" @click="pickBrowsePath">
+                  ✓ 选用此目录
+                </button>
+              </div>
+            </div>
+            <div v-if="browseErr" style="color:#f5b4b4;font-size:12px;margin-top:6px">{{ browseErr }}</div>
+            <div v-else-if="!browseDirs.length" class="section-sub" style="margin-top:6px">该目录下没有子文件夹</div>
+            <div v-else class="dir-chips">
+              <button
+                v-for="d in browseDirs"
+                :key="d.path"
+                type="button"
+                class="dir-chip"
+                @click="browseDir(d.path)"
+              >
+                📁 {{ d.name }}
+              </button>
+            </div>
+          </div>
+
+          <div style="display:flex;flex-wrap:wrap;gap:12px;align-items:center;margin-top:10px">
+            <select class="input" style="width:auto;min-width:130px" v-model="newLib.kind">
+              <option value="movie">电影（单部影片）</option>
+              <option value="series">剧集（多集连载）</option>
+              <option value="clip">短片 / 番号（宽屏）</option>
+            </select>
+            <label class="chk">
+              <input type="checkbox" v-model="newLib.is_private" />
+              🔒 设为私密库（需 PIN 解锁可见）
+            </label>
+            <button type="submit" class="btn btn-primary" :disabled="savingLib">
+              {{ savingLib ? '添加中...' : '+ 添加并扫描' }}
+            </button>
+          </div>
+        </form>
+
+        <div class="setting-block">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
+            <h4 style="margin-bottom:0">已添加的自定义目录 ({{ customLibs.length }})</h4>
+            <button class="btn" style="padding:4px 9px;font-size:12px" :disabled="scanStatus.running" @click="$emit('scan')">
+              {{ scanStatus.running ? '扫描中...' : '↻ 立即扫描' }}
+            </button>
+          </div>
+          <div v-if="!customLibs.length" class="empty-state" style="padding:20px 0">
+            暂未添加自定义视频目录。
+          </div>
+          <div v-else class="table-list">
+            <div v-for="lib in customLibs" :key="lib.id" class="item-row">
+              <div style="min-width:190px;flex:1">
+                <div style="font-size:13px;font-weight:600">
+                  {{ lib.is_private ? '🔒 ' : '' }}{{ lib.label }}
+                  <span class="mini-tag">{{ kindLabel(lib.kind) }}</span>
+                  <span v-if="!lib.exists" class="mini-tag red">目录不存在</span>
+                  <span v-else class="mini-tag">{{ lib.item_count }} 部 / {{ lib.file_count }} 文件</span>
+                </div>
+                <div class="section-sub" style="word-break:break-all;margin-top:2px">
+                  <code>{{ lib.root_path }}</code>
+                </div>
+              </div>
+              <div class="row-toggles">
+                <select
+                  class="input"
+                  style="width:auto;padding:4px 8px;font-size:12px"
+                  :value="lib.kind"
+                  @change="updateCustomLibrary(lib, { kind: $event.target.value })"
+                >
+                  <option value="movie">电影</option>
+                  <option value="series">剧集</option>
+                  <option value="clip">短片</option>
+                </select>
+                <label class="chk">
+                  <input type="checkbox" :checked="lib.enabled" @change="updateCustomLibrary(lib, { enabled: $event.target.checked })" />
+                  启用
+                </label>
+                <label class="chk">
+                  <input type="checkbox" :checked="lib.is_private" @change="updateCustomLibrary(lib, { is_private: $event.target.checked })" />
+                  🔒 私密
+                </label>
+                <button class="btn" style="padding:4px 8px;font-size:11px" @click="renameCustomLibrary(lib)">改名</button>
+                <button class="btn btn-danger-soft" style="padding:4px 8px;font-size:11px" @click="removeCustomLibrary(lib)">移除</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="setting-block">
+          <h4>内置媒体目录（{{ serverSettings.media_root || '/data/jellyfin/media' }}）</h4>
+          <div class="table-list">
+            <div v-for="b in builtinLibs" :key="b.key" class="item-row" style="opacity:0.86">
+              <div style="flex:1">
+                <div style="font-size:13px;font-weight:600">
+                  {{ b.is_private ? '🔒 ' : '' }}{{ b.label }}
+                  <span class="mini-tag">{{ kindLabel(b.kind) }}</span>
+                  <span class="mini-tag">{{ b.item_count }} 部 / {{ b.file_count }} 文件</span>
+                </div>
+                <div class="section-sub" style="margin-top:2px"><code>{{ b.root_path }}</code></div>
+              </div>
+              <span class="mini-tag gold">内置</span>
+            </div>
+          </div>
+        </div>
       </div>
 
       <!-- Tab 2: AnimeFlow Sources Manager (Admin) -->
@@ -254,7 +396,7 @@ const props = defineProps({
   scanStatus: { type: Object, default: () => ({}) },
   currentUser: { type: Object, default: null },
 })
-const emit = defineEmits(['close', 'unlocked', 'scan', 'toast'])
+const emit = defineEmits(['close', 'unlocked', 'scan', 'toast', 'libraries-changed'])
 
 const tab = ref('general')
 const pinInputEl = ref(null)
@@ -269,6 +411,17 @@ const oldPin = ref('')
 const newPin = ref('')
 const oldPwd = ref('')
 const newPwd = ref('')
+
+// Custom Media Libraries
+const builtinLibs = ref([])
+const customLibs = ref([])
+const savingLib = ref(false)
+const newLib = ref({ label: '', root_path: '', kind: 'movie', is_private: false })
+const dirBrowserOpen = ref(false)
+const browsePath = ref('/data')
+const browseParent = ref('')
+const browseDirs = ref([])
+const browseErr = ref('')
 
 // Sources
 const animeSources = ref([])
@@ -361,6 +514,124 @@ async function submitChangePassword() {
     newPwd.value = ''
     msg.value = '登录密码已更新'
     emit('toast', '登录密码已更新')
+  } catch (e) {
+    err.value = e.message
+  }
+}
+
+function kindLabel(k) {
+  return k === 'series' ? '剧集' : k === 'clip' ? '短片' : '电影'
+}
+
+async function loadLibrariesAdmin() {
+  try {
+    const res = await apiFetch('/api/admin/libraries')
+    builtinLibs.value = res.builtins || []
+    customLibs.value = res.customs || []
+  } catch {}
+}
+
+function openLibrariesTab() {
+  tab.value = 'libraries'
+  err.value = ''
+  msg.value = ''
+  loadLibrariesAdmin()
+}
+
+async function browseDir(path) {
+  browseErr.value = ''
+  try {
+    const res = await apiFetch(`/api/admin/fs/browse?path=${encodeURIComponent(path || '/data')}`)
+    browsePath.value = res.path || path
+    browseParent.value = res.parent || ''
+    browseDirs.value = res.dirs || []
+  } catch (e) {
+    browseErr.value = e.message
+    browseDirs.value = []
+  }
+}
+
+function toggleDirBrowser() {
+  dirBrowserOpen.value = !dirBrowserOpen.value
+  if (dirBrowserOpen.value) {
+    const seed = (newLib.value.root_path || '').trim() || serverSettings.value.media_root || '/data'
+    browseDir(seed)
+  }
+}
+
+function pickBrowsePath() {
+  newLib.value.root_path = browsePath.value
+  if (!newLib.value.label.trim()) {
+    const seg = browsePath.value.split('/').filter(Boolean).pop() || ''
+    if (seg) newLib.value.label = seg
+  }
+  dirBrowserOpen.value = false
+}
+
+async function addCustomLibrary() {
+  err.value = ''
+  msg.value = ''
+  if (!newLib.value.label.trim() || !newLib.value.root_path.trim()) {
+    err.value = '请填写分类名称和服务器绝对路径'
+    return
+  }
+  savingLib.value = true
+  try {
+    await apiFetch('/api/admin/libraries', {
+      method: 'POST',
+      body: JSON.stringify({
+        label: newLib.value.label.trim(),
+        root_path: newLib.value.root_path.trim(),
+        kind: newLib.value.kind,
+        is_private: Boolean(newLib.value.is_private),
+        enabled: true,
+      }),
+    })
+    newLib.value = { label: '', root_path: '', kind: 'movie', is_private: false }
+    dirBrowserOpen.value = false
+    await loadLibrariesAdmin()
+    emit('libraries-changed')
+    msg.value = '目录已添加，后台正在增量扫描影片'
+    emit('toast', '视频目录已添加并开始扫描')
+  } catch (e) {
+    err.value = e.message
+  } finally {
+    savingLib.value = false
+  }
+}
+
+async function updateCustomLibrary(lib, patch) {
+  err.value = ''
+  msg.value = ''
+  try {
+    await apiFetch(`/api/admin/libraries/${lib.id}`, {
+      method: 'PUT',
+      body: JSON.stringify(patch),
+    })
+    await loadLibrariesAdmin()
+    emit('libraries-changed')
+    msg.value = `已更新目录「${lib.label}」`
+  } catch (e) {
+    err.value = e.message
+  }
+}
+
+async function renameCustomLibrary(lib) {
+  const next = window.prompt('输入新的分类名称（1~32 字）：', lib.label)
+  if (!next || !next.trim() || next.trim() === lib.label) return
+  await updateCustomLibrary(lib, { label: next.trim() })
+}
+
+async function removeCustomLibrary(lib) {
+  if (!window.confirm(`确定从影院移除目录「${lib.label}」吗？（不会删除服务器磁盘上的任何视频文件）`)) return
+  err.value = ''
+  msg.value = ''
+  try {
+    await apiFetch(`/api/admin/libraries/${lib.id}`, { method: 'DELETE' })
+    await loadLibrariesAdmin()
+    emit('libraries-changed')
+    msg.value = `已移除目录「${lib.label}」`
+    emit('toast', `已移除目录「${lib.label}」`)
   } catch (e) {
     err.value = e.message
   }
@@ -509,6 +780,7 @@ onMounted(async () => {
       serverSettings.value = await apiFetch('/api/settings')
     } catch {}
     if (props.currentUser?.is_admin) {
+      loadLibrariesAdmin()
       loadSources()
       loadUsers()
     }
@@ -603,5 +875,46 @@ onMounted(async () => {
 .user-create-grid .input {
   flex: 1;
   min-width: 140px;
+}
+.lib-create-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+.dir-browser-box {
+  margin-top: 10px;
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 10px 12px;
+}
+.dir-browser-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.dir-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+  max-height: 180px;
+  overflow-y: auto;
+}
+.dir-chip {
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid var(--border);
+  color: #e5e7eb;
+  border-radius: 8px;
+  padding: 4px 9px;
+  font-size: 12px;
+  cursor: pointer;
+}
+.dir-chip:hover {
+  border-color: var(--accent);
+  color: var(--accent);
 }
 </style>

@@ -46,7 +46,13 @@ from .media_utils import (
     iter_file_range,
     shift_vtt_timestamps,
 )
-from .scanner import get_scan_status, trigger_scan_async
+from .scanner import (
+    get_all_library_meta,
+    get_scan_status,
+    list_custom_libraries,
+    resolve_media_path,
+    trigger_scan_async,
+)
 from .security import (
     SESSION_COOKIE_NAME,
     SESSION_TTL_SECONDS,
@@ -259,14 +265,20 @@ def _serialize_file(row: Any, progress_row: Optional[Any] = None, pt: Optional[s
     }
 
 
-def _serialize_item(row: Any, progress_info: Optional[dict[str, Any]] = None, pt: Optional[str] = None) -> dict[str, Any]:
+def _serialize_item(
+    row: Any,
+    progress_info: Optional[dict[str, Any]] = None,
+    pt: Optional[str] = None,
+    lib_meta: Optional[dict[str, dict[str, Any]]] = None,
+) -> dict[str, Any]:
     q = f"&pt={pt}" if pt else ""
     q_only = f"?pt={pt}" if pt else ""
-    lib = LIB_BY_KEY.get(row["library_key"])
+    meta_map = lib_meta if lib_meta is not None else get_all_library_meta()
+    lib = meta_map.get(row["library_key"])
     return {
         "id": row["id"],
         "library_key": row["library_key"],
-        "library_label": lib.label if lib else row["library_key"],
+        "library_label": lib["label"] if lib else row["library_key"],
         "kind": row["kind"],
         "is_private": bool(row["is_private"]),
         "title": row["title"],
@@ -534,6 +546,8 @@ def api_libraries(
     user: dict[str, Any] = Depends(get_current_user),
 ):
     unlocked = _unlocked(user, x_private_token, pt)
+    lib_meta = get_all_library_meta()
+    custom_libs = list_custom_libraries(only_enabled=True)
     with db_session() as conn:
         rows = conn.execute(
             """
@@ -545,16 +559,25 @@ def api_libraries(
             (int(unlocked),),
         ).fetchall()
 
-    counts = {r["library_key"]: (r["item_count"], r["file_count"] or 0, bool(r["is_private"])) for r in rows}
+    counts: dict[str, tuple[int, int, bool]] = {}
+    for r in rows:
+        k = r["library_key"]
+        prev_ic, prev_fc, prev_priv = counts.get(k, (0, 0, False))
+        counts[k] = (prev_ic + int(r["item_count"] or 0), prev_fc + int(r["file_count"] or 0), prev_priv or bool(r["is_private"]))
+
     ordered_keys = ["movie", "anime"] + (["fc2", "jaav"] if unlocked else [])
+    for cl in custom_libs:
+        if cl["lib_key"] not in ordered_keys:
+            if not cl["is_private"] or unlocked:
+                ordered_keys.append(cl["lib_key"])
     for k in counts:
         if k not in ordered_keys:
             ordered_keys.append(k)
 
     libs = []
     for k in ordered_keys:
+        meta = lib_meta.get(k)
         if k == "anime" and k not in counts:
-            # Always keep the "番剧" channel visible even if local animation folder is empty
             ld = LIB_BY_KEY["anime"]
             libs.append(
                 {
@@ -568,22 +591,253 @@ def api_libraries(
             )
             continue
         if k not in counts:
+            if meta and not meta.get("is_builtin") and meta.get("enabled"):
+                is_priv = bool(meta["is_private"])
+                if is_priv and not unlocked:
+                    continue
+                libs.append(
+                    {
+                        "key": k,
+                        "label": meta["label"],
+                        "kind": meta["kind"],
+                        "is_private": is_priv,
+                        "item_count": 0,
+                        "file_count": 0,
+                    }
+                )
             continue
         ic, fc, is_priv = counts[k]
+        if meta and not meta.get("is_builtin"):
+            if not meta.get("enabled"):
+                continue
+            is_priv = bool(meta["is_private"])
         if is_priv and not unlocked:
             continue
-        ld = LIB_BY_KEY.get(k)
         libs.append(
             {
                 "key": k,
-                "label": ld.label if ld else k,
-                "kind": ld.kind if ld else "movie",
+                "label": meta["label"] if meta else k,
+                "kind": meta["kind"] if meta else "movie",
                 "is_private": is_priv,
                 "item_count": ic,
                 "file_count": fc,
             }
         )
     return {"unlocked": unlocked, "libraries": libs}
+
+
+# ---------- Admin Custom Media Directories ----------
+
+class MediaLibraryCreateBody(BaseModel):
+    label: str
+    root_path: str
+    kind: str = "movie"  # movie | series | clip
+    is_private: bool = False
+    enabled: bool = True
+
+
+class MediaLibraryUpdateBody(BaseModel):
+    label: Optional[str] = None
+    root_path: Optional[str] = None
+    kind: Optional[str] = None
+    is_private: Optional[bool] = None
+    enabled: Optional[bool] = None
+
+
+@app.get("/api/admin/fs/browse")
+def api_admin_browse_dir(
+    path: str = Query(default="/data"),
+    user: dict[str, Any] = Depends(require_admin),
+):
+    raw = (path or "/").strip() or "/"
+    target = Path(raw)
+    if not target.is_absolute():
+        raise HTTPException(status_code=400, detail="请输入绝对路径（如 /data）")
+    try:
+        resolved = target.resolve()
+    except OSError as exc:
+        raise HTTPException(status_code=400, detail=f"无效路径: {exc}")
+    if not resolved.exists() or not resolved.is_dir():
+        raise HTTPException(status_code=404, detail=f"目录不存在：{resolved}")
+    subdirs = []
+    try:
+        for entry in sorted(resolved.iterdir(), key=lambda p: p.name.lower()):
+            if entry.name.startswith("."):
+                continue
+            try:
+                if entry.is_dir():
+                    subdirs.append({"name": entry.name, "path": str(entry)})
+            except OSError:
+                continue
+    except PermissionError:
+        raise HTTPException(status_code=403, detail=f"无权限读取目录：{resolved}")
+    parent = str(resolved.parent) if resolved.parent != resolved else ""
+    return {"path": str(resolved), "parent": parent, "dirs": subdirs[:200]}
+
+
+@app.get("/api/admin/libraries")
+def api_admin_list_libraries(user: dict[str, Any] = Depends(require_admin)):
+    with db_session() as conn:
+        cnt_rows = conn.execute(
+            "SELECT library_key, COUNT(*) AS item_count, SUM(file_count) AS file_count FROM media_items GROUP BY library_key"
+        ).fetchall()
+    cnt_map = {r["library_key"]: (int(r["item_count"] or 0), int(r["file_count"] or 0)) for r in cnt_rows}
+
+    builtins = []
+    for ld in LIB_BY_KEY.values():
+        p = MEDIA_ROOT / ld.folder
+        ic, fc = cnt_map.get(ld.key, (0, 0))
+        builtins.append(
+            {
+                "key": ld.key,
+                "label": ld.label,
+                "root_path": str(p),
+                "kind": ld.kind,
+                "is_private": bool(ld.is_private),
+                "exists": p.is_dir(),
+                "item_count": ic,
+                "file_count": fc,
+            }
+        )
+
+    customs = []
+    for row in list_custom_libraries(only_enabled=False):
+        ic, fc = cnt_map.get(row["lib_key"], (0, 0))
+        customs.append(
+            {
+                "id": int(row["id"]),
+                "key": row["lib_key"],
+                "label": row["label"],
+                "root_path": row["root_path"],
+                "kind": row["kind"] or "movie",
+                "is_private": bool(row["is_private"]),
+                "enabled": bool(row["enabled"]),
+                "exists": Path(row["root_path"]).is_dir(),
+                "item_count": ic,
+                "file_count": fc,
+                "created_at": int(row["created_at"] or 0),
+                "updated_at": int(row["updated_at"] or 0),
+            }
+        )
+    return {"media_root": str(MEDIA_ROOT), "builtins": builtins, "customs": customs}
+
+
+@app.post("/api/admin/libraries")
+def api_admin_create_library(body: MediaLibraryCreateBody, user: dict[str, Any] = Depends(require_admin)):
+    label = (body.label or "").strip()
+    raw_path = (body.root_path or "").strip()
+    kind = (body.kind or "movie").strip().lower()
+    if not label or len(label) > 32:
+        raise HTTPException(status_code=400, detail="目录名称需为 1~32 个字符")
+    if kind not in ("movie", "series", "clip"):
+        raise HTTPException(status_code=400, detail="类型仅支持 movie / series / clip")
+    if not raw_path:
+        raise HTTPException(status_code=400, detail="请填写服务器绝对路径")
+    p = Path(raw_path)
+    if not p.is_absolute():
+        raise HTTPException(status_code=400, detail="必须填写服务器上的绝对路径（例如 /data/movies）")
+    try:
+        resolved = p.resolve()
+    except OSError as exc:
+        raise HTTPException(status_code=400, detail=f"无效路径: {exc}")
+    if not resolved.exists() or not resolved.is_dir():
+        raise HTTPException(status_code=400, detail=f"目录不存在或不是文件夹：{resolved}")
+    if resolved == MEDIA_ROOT.resolve():
+        raise HTTPException(status_code=400, detail="不能重复添加媒体根目录本身，请选择具体子目录或其他磁盘路径")
+
+    norm_path = str(resolved)
+    slug = re.sub(r"[^a-z0-9]+", "_", resolved.name.lower()).strip("_")[:18] or "dir"
+    short_hash = hashlib.md5(norm_path.encode("utf-8")).hexdigest()[:6]
+    lib_key = f"custom_{slug}_{short_hash}"
+    now = int(time.time())
+
+    with db_session() as conn:
+        dup = conn.execute("SELECT id, label FROM media_libraries WHERE root_path = ?", (norm_path,)).fetchone()
+        if dup:
+            raise HTTPException(status_code=409, detail=f"该目录已添加为「{dup['label']}」")
+        cur = conn.execute(
+            """
+            INSERT INTO media_libraries(lib_key, label, root_path, kind, is_private, enabled, sort_order, created_at, updated_at)
+            VALUES(?, ?, ?, ?, ?, ?, 100, ?, ?)
+            """,
+            (lib_key, label, norm_path, kind, int(body.is_private), int(body.enabled), now, now),
+        )
+        new_id = int(cur.lastrowid)
+
+    started = trigger_scan_async(generate_thumbs=True)
+    return {
+        "ok": True,
+        "id": new_id,
+        "key": lib_key,
+        "root_path": norm_path,
+        "scan_started": started,
+    }
+
+
+@app.put("/api/admin/libraries/{lib_id}")
+def api_admin_update_library(lib_id: int, body: MediaLibraryUpdateBody, user: dict[str, Any] = Depends(require_admin)):
+    with db_session() as conn:
+        row = conn.execute("SELECT * FROM media_libraries WHERE id = ?", (lib_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="目录配置不存在")
+        label = row["label"] if body.label is None else body.label.strip()
+        if not label or len(label) > 32:
+            raise HTTPException(status_code=400, detail="目录名称需为 1~32 个字符")
+        kind = row["kind"] if body.kind is None else body.kind.strip().lower()
+        if kind not in ("movie", "series", "clip"):
+            raise HTTPException(status_code=400, detail="类型仅支持 movie / series / clip")
+        root_path = row["root_path"]
+        need_rescan = False
+        if body.root_path is not None and body.root_path.strip() != row["root_path"]:
+            p = Path(body.root_path.strip())
+            if not p.is_absolute():
+                raise HTTPException(status_code=400, detail="必须填写服务器绝对路径")
+            resolved = p.resolve()
+            if not resolved.exists() or not resolved.is_dir():
+                raise HTTPException(status_code=400, detail=f"目录不存在或不是文件夹：{resolved}")
+            root_path = str(resolved)
+            dup = conn.execute(
+                "SELECT id, label FROM media_libraries WHERE root_path = ? AND id != ?",
+                (root_path, lib_id),
+            ).fetchone()
+            if dup:
+                raise HTTPException(status_code=409, detail=f"该目录已添加为「{dup['label']}」")
+            need_rescan = True
+
+        is_private = int(row["is_private"]) if body.is_private is None else int(body.is_private)
+        enabled = int(row["enabled"]) if body.enabled is None else int(body.enabled)
+        if enabled != int(row["enabled"]):
+            need_rescan = True
+
+        now = int(time.time())
+        conn.execute(
+            """
+            UPDATE media_libraries
+            SET label=?, root_path=?, kind=?, is_private=?, enabled=?, updated_at=?
+            WHERE id=?
+            """,
+            (label, root_path, kind, is_private, enabled, now, lib_id),
+        )
+        conn.execute(
+            "UPDATE media_items SET is_private=?, kind=? WHERE library_key=?",
+            (is_private, kind, row["lib_key"]),
+        )
+        if not enabled:
+            conn.execute("DELETE FROM media_items WHERE library_key = ?", (row["lib_key"],))
+
+    scan_started = trigger_scan_async(generate_thumbs=True) if need_rescan else False
+    return {"ok": True, "scan_started": scan_started}
+
+
+@app.delete("/api/admin/libraries/{lib_id}")
+def api_admin_delete_library(lib_id: int, user: dict[str, Any] = Depends(require_admin)):
+    with db_session() as conn:
+        row = conn.execute("SELECT * FROM media_libraries WHERE id = ?", (lib_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="目录配置不存在")
+        conn.execute("DELETE FROM media_items WHERE library_key = ?", (row["lib_key"],))
+        conn.execute("DELETE FROM media_libraries WHERE id = ?", (lib_id,))
+    return {"ok": True}
 
 
 @app.get("/api/continue")
@@ -758,10 +1012,11 @@ def api_video_feed(
     pt_out = token if unlocked else None
     q_amp = f"&pt={pt_out}" if pt_out else ""
 
+    lib_meta = get_all_library_meta()
     entries = []
     for r in rows:
         sf = _serialize_file(r, progress_row=None, pt=pt_out)
-        lib = LIB_BY_KEY.get(r["library_key"])
+        lib = lib_meta.get(r["library_key"])
         thumb = (
             sf["thumb_url"]
             or (f"/api/image/item/{r['item_id']}?type=cover&v={r['item_updated_at']}{q_amp}" if r["cover_path"] else "")
@@ -774,7 +1029,7 @@ def api_video_feed(
                 "episode_title": r["episode_title"],
                 "file_count": r["file_count"],
                 "library_key": r["library_key"],
-                "library_label": lib.label if lib else r["library_key"],
+                "library_label": lib["label"] if lib else r["library_key"],
                 "is_private": bool(r["is_private"]),
                 "duration": sf["duration"],
                 "width": sf["width"],
@@ -1048,8 +1303,8 @@ def _load_file_for_access(file_id: int, unlocked: bool) -> tuple[Any, Path]:
         raise HTTPException(status_code=404, detail="视频文件不存在")
     if row["is_private"] and not unlocked:
         raise HTTPException(status_code=403, detail="私密片库未解锁")
-    video_path = (MEDIA_ROOT / row["rel_path"]).resolve()
-    if not video_path.exists() or not str(video_path).startswith(str(MEDIA_ROOT.resolve())):
+    video_path = resolve_media_path(row["rel_path"])
+    if not video_path:
         raise HTTPException(status_code=404, detail="磁盘上找不到该视频文件")
     return row, video_path
 
@@ -1182,8 +1437,8 @@ def api_subtitle_vtt(
         match = next((s for s in ext_subs if s["key"] == sub_key), None)
         if not match:
             raise HTTPException(status_code=404, detail="外挂字幕不存在")
-        sub_path = (MEDIA_ROOT / match["rel_path"]).resolve()
-        if not sub_path.exists():
+        sub_path = resolve_media_path(match["rel_path"])
+        if not sub_path:
             raise HTTPException(status_code=404, detail="字幕文件不存在")
         vtt = shift_vtt_timestamps(convert_external_subtitle_to_vtt(sub_path), offset)
         return PlainTextResponse(vtt, media_type="text/vtt; charset=utf-8")
@@ -1213,8 +1468,8 @@ def api_subtitle_raw(
     match = next((s for s in ext_subs if s["key"] == sub_key), None)
     if not match:
         raise HTTPException(status_code=404, detail="外挂字幕不存在")
-    sub_path = (MEDIA_ROOT / match["rel_path"]).resolve()
-    if not sub_path.exists():
+    sub_path = resolve_media_path(match["rel_path"])
+    if not sub_path:
         raise HTTPException(status_code=404, detail="字幕文件不存在")
     mime = mimetypes.guess_type(str(sub_path))[0] or "application/x-subrip"
     return FileResponse(sub_path, media_type=mime)

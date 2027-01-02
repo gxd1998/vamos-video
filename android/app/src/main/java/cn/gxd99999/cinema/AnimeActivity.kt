@@ -40,7 +40,7 @@ class AnimeActivity : AppCompatActivity() {
     private val main = Handler(Looper.getMainLooper())
 
     private var tvMode: Boolean = false
-    private var activeTab: String = "calendar" // calendar | follows | heat | rank | search
+    private var activeTab: String = "calendar" // calendar | follows | history | heat | rank | search
     private var calendarDays: List<AnimeCalendarDay> = emptyList()
     private var activeWeekday: Int = todayWeekday()
 
@@ -82,12 +82,30 @@ class AnimeActivity : AppCompatActivity() {
 
         val rv = findViewById<RecyclerView>(R.id.rv_anime_grid)
         rv.layoutManager = GridLayoutManager(this, if (tvMode) 4 else 2)
-        adapter = AnimeGridAdapter(tvMode) { card ->
-            startActivity(
-                Intent(this, AnimeDetailActivity::class.java)
-                    .putExtra("subject_id", card.subjectId)
-            )
-        }
+        adapter = AnimeGridAdapter(
+            isTv = tvMode,
+            onClick = { card ->
+                if (card.kind == "local" && card.localItemId > 0) {
+                    startActivity(
+                        Intent(this, DetailActivity::class.java)
+                            .putExtra("item_id", card.localItemId)
+                    )
+                } else if (card.subjectId > 0) {
+                    startActivity(
+                        Intent(this, AnimeDetailActivity::class.java)
+                            .putExtra("subject_id", card.subjectId)
+                    )
+                }
+            },
+            onLongClick = { card ->
+                if (activeTab == "history") {
+                    showHistoryItemActions(card)
+                    true
+                } else {
+                    false
+                }
+            }
+        )
         rv.adapter = adapter
 
         findViewById<View>(R.id.btn_anime_back).setOnClickListener { finish() }
@@ -106,9 +124,58 @@ class AnimeActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
-        if (activeTab == "follows") {
+        if (activeTab == "follows" || activeTab == "history") {
             loadCurrentTab()
         }
+    }
+
+    private fun showHistoryItemActions(card: AnimeSubjectCard) {
+        val targetId = if (card.kind == "local") card.localItemId else card.subjectId
+        if (targetId <= 0) return
+        val actions = arrayOf(
+            "删除「${card.title}」的观看记录",
+            "清空当前账号的全部番剧观看历史"
+        )
+        AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle("管理观看历史")
+            .setItems(actions) { _, which ->
+                if (which == 0) {
+                    io.execute {
+                        runCatching { CinemaApi.deleteAnimeHistoryItem(this, card.kind, targetId) }
+                            .onSuccess {
+                                main.post {
+                                    Toast.makeText(this, "已移除该观看记录", Toast.LENGTH_SHORT).show()
+                                    loadCurrentTab()
+                                }
+                            }
+                            .onFailure { e ->
+                                main.post { Toast.makeText(this, "删除失败：${e.message}", Toast.LENGTH_SHORT).show() }
+                            }
+                    }
+                } else {
+                    AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                        .setTitle("确认清空观看历史？")
+                        .setMessage("仅清空当前账号的番剧历史记录，不影响其他账号和本地缓存文件。")
+                        .setNegativeButton("取消", null)
+                        .setPositiveButton("确认清空") { _, _ ->
+                            io.execute {
+                                runCatching { CinemaApi.clearAnimeHistory(this) }
+                                    .onSuccess {
+                                        main.post {
+                                            Toast.makeText(this, "已清空番剧观看历史", Toast.LENGTH_SHORT).show()
+                                            loadCurrentTab()
+                                        }
+                                    }
+                                    .onFailure { e ->
+                                        main.post { Toast.makeText(this, "清空失败：${e.message}", Toast.LENGTH_SHORT).show() }
+                                    }
+                            }
+                        }
+                        .show()
+                }
+            }
+            .setNegativeButton("取消", null)
+            .show()
     }
 
     private fun todayWeekday(): Int {
@@ -121,6 +188,7 @@ class AnimeActivity : AppCompatActivity() {
         val tabs = listOf(
             "calendar" to "📅 每日放送",
             "follows" to "♥ 我的追番",
+            "history" to "🕒 观看历史",
             "heat" to "🔥 热门",
             "rank" to "🏆 高分榜",
             "search" to "🔍 搜番结果"
@@ -211,6 +279,22 @@ class AnimeActivity : AppCompatActivity() {
                     }
                 } catch (e: Exception) {
                     showError("加载追番列表失败：${e.message}")
+                }
+            }
+            "history" -> io.execute {
+                try {
+                    val list = CinemaApi.getAnimeHistory(this)
+                    main.post {
+                        swipe.isRefreshing = false
+                        adapter.submit(list)
+                        if (list.isEmpty()) {
+                            val name = Prefs.getAuthDisplayName(this).ifBlank { "当前账号" }
+                            tvStatus.text = "${name}暂无番剧观看历史（长按历史卡片可删除或清空）"
+                            tvStatus.visibility = View.VISIBLE
+                        }
+                    }
+                } catch (e: Exception) {
+                    showError("加载观看历史失败：${e.message}")
                 }
             }
             "heat", "rank" -> io.execute {
@@ -370,7 +454,8 @@ class AnimeActivity : AppCompatActivity() {
 
     private class AnimeGridAdapter(
         private val isTv: Boolean,
-        private val onClick: (AnimeSubjectCard) -> Unit
+        private val onClick: (AnimeSubjectCard) -> Unit,
+        private val onLongClick: (AnimeSubjectCard) -> Boolean = { false }
     ) : RecyclerView.Adapter<AnimeGridAdapter.VH>() {
 
         private var items: List<AnimeSubjectCard> = emptyList()
@@ -408,9 +493,16 @@ class AnimeActivity : AppCompatActivity() {
             holder.tvBadge.text = item.badge.ifBlank { "番剧" }
             holder.tvTitle.text = item.title
             holder.tvSub.text = item.subtitle.ifBlank { "Bangumi" }
-            holder.pbCard.visibility = View.GONE
+            if (item.progressPercent > 0.0) {
+                holder.pbCard.visibility = View.VISIBLE
+                holder.pbCard.max = 100
+                holder.pbCard.progress = item.progressPercent.toInt().coerceIn(1, 100)
+            } else {
+                holder.pbCard.visibility = View.GONE
+            }
 
             holder.itemView.setOnClickListener { onClick(item) }
+            holder.itemView.setOnLongClickListener { onLongClick(item) }
             holder.itemView.setOnFocusChangeListener { v, hasFocus ->
                 if (isTv) {
                     val scale = if (hasFocus) 1.05f else 1.0f
