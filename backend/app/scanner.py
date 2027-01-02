@@ -391,6 +391,12 @@ def _scan_single_library_dir(
         logger.warning("Cannot read directory %s: %s", top_dir, exc)
         return
 
+    loose_stem_counts: dict[str, int] = {}
+    for entry in entries:
+        if not entry.name.startswith(".") and entry.is_file() and entry.suffix.lower() in VIDEO_EXTS:
+            k = entry.stem.lower()
+            loose_stem_counts[k] = loose_stem_counts.get(k, 0) + 1
+
     for entry in entries:
         if entry.name.startswith("."):
             continue
@@ -402,7 +408,8 @@ def _scan_single_library_dir(
             if vids:
                 item_groups.append((entry.name, entry, sorted(vids, key=lambda p: p.name.lower())))
         elif entry.is_file() and entry.suffix.lower() in VIDEO_EXTS:
-            item_groups.append((entry.stem, top_dir, [entry]))
+            gname = entry.name if loose_stem_counts.get(entry.stem.lower(), 0) > 1 else entry.stem
+            item_groups.append((gname, top_dir, [entry]))
 
     for group_name, group_dir, video_paths in item_groups:
         folder_rel = f"{rel_prefix}{group_dir.relative_to(base_root).as_posix()}"
